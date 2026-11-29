@@ -36,6 +36,8 @@ function createApp() {
   // mediaRef data URLs (photos) are stored on messages; keep the cap generous
   // but finite (MongoDB's default max document size is 16 MB).
   app.use(express.json({ limit: '16mb' }));
+  const compression = require('compression');
+  app.use(compression());
   app.use(morgan('tiny'));
 
   app.get('/', (req, res) => res.json({ ok: true, service: 'realtydesk-server', version: '0.1.0' }));

@@ -161,7 +161,7 @@ router.get('/repeated-ids', async (req, res) => {
 });
 
 router.get('/', async (req, res) => {
-  const { scope = 'mine', filter = 'all', q, updatedSince, limit } = req.query;
+  const { scope = 'mine', filter = 'all', q, updatedSince, before, limit } = req.query;
 
   if (scope === 'all' && req.auth.role !== 'owner') {
     return res.status(403).json({ error: 'Only owner role may request scope=all' });
@@ -191,6 +191,14 @@ router.get('/', async (req, res) => {
     const since = new Date(updatedSince);
     if (!isNaN(since.getTime())) {
       query.updatedAt = { $gt: since };
+    }
+  }
+
+  // Cursor pagination for chat lists.
+  if (before) {
+    const beforeDate = new Date(before);
+    if (!isNaN(beforeDate.getTime())) {
+      query.lastMessageAt = { $lt: beforeDate };
     }
   }
 

@@ -212,20 +212,31 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ isTransferred }),
     }),
+  applyMutations: (mutations: Array<{ queueId?: number; type: string; id: string; payload?: any }>) =>
+    request<{ results: Array<{ id: any; ok: boolean; error?: string }> }>('/sync/mutations', {
+      method: 'POST',
+      body: JSON.stringify({ mutations }),
+    }),
 
   listChats: (params: {
     scope?: 'mine' | 'all';
     filter?: 'all' | 'repeated' | 'transferred' | 'mine' | 'unread' | 'archived' | 'blocked';
     q?: string;
     includeArchived?: boolean;
+    updatedSince?: string;
+    before?: string;
+    limit?: number;
   }) => {
     const clean: Record<string, string> = {};
     if (params.scope) clean.scope = params.scope;
     if (params.filter) clean.filter = params.filter;
     if (params.q) clean.q = params.q;
     if (params.includeArchived) clean.includeArchived = 'true';
+    if (params.updatedSince) clean.updatedSince = params.updatedSince;
+    if (params.before) clean.before = params.before;
+    if (params.limit) clean.limit = String(params.limit);
     const qs = new URLSearchParams(clean).toString();
-    return request<{ chats: any[] }>(`/chats?${qs}`);
+    return request<{ chats: any[]; serverTime?: string }>(`/chats?${qs}`);
   },
 
   /**

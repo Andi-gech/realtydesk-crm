@@ -229,7 +229,12 @@ function ContactNotesDrawer({
       setNewNote('');
       notify('Note saved', 'success');
     } catch (err: any) {
-      notify(err.message || 'Failed to save note');
+      // Offline-first: queue and keep an optimistic note.
+      syncQueueEnqueue('note', contactId, 'create', { text: newNote.trim() }).catch(() => {});
+      const tempNote = { _id: `offline-${Date.now()}`, text: newNote.trim(), createdAt: new Date().toISOString(), pending: true };
+      setNotes((prev) => [tempNote, ...prev]);
+      setNewNote('');
+      notify('Saved offline - will sync when connected', 'success');
     } finally {
       setSubmitting(false);
     }
@@ -938,7 +943,7 @@ function markTransferredSticky(id: string | number | undefined | null) {
     const key = String(id);
     if (set.has(key)) return;
     set.add(key);
-    localStorage.setItem(TRANSFERRED_IDS_KEY, JSON.stringify(Array.from(set)));
+    // SQL is the durable store; localStorage mirror removed.
   } catch {}
 }
 
@@ -1170,6 +1175,8 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   const [serverRepeatedIds, setServerRepeatedIds] = useState<Set<string>>(new Set());
   const [serverCollisionMap, setServerCollisionMap] = useState<Map<string, string>>(new Map());
   const [serverRepeatedCount, setServerRepeatedCount] = useState<number>(0);
+  const [hasMoreChats, setHasMoreChats] = useState(true);
+  const [loadingMoreChats, setLoadingMoreChats] = useState(false);
   // Monotonic counter so a stale repeated-ids response can't overwrite newer data.
   const repeatedFetchSeq = useRef(0);
   const lastRepeatedFetchAtRef = useRef(0);
@@ -1224,31 +1231,51 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     try {
       const items = await syncQueueList(50);
       if (!items.length) return;
-      const doneIds: number[] = [];
-      for (const item of items) {
-        try {
-          const payload = JSON.parse(item.payload || '{}');
-          if (item.entityType === 'transfer') {
-            await api.markChatTransferred(item.entityKey, payload.isTransferred !== false);
-          } else if (item.entityType === 'read') {
-            await api.markChatRead(item.entityKey);
-          } else if (item.entityType === 'archive') {
-            await api.toggleArchiveChat(item.entityKey, !!payload.isArchived);
-          } else if (item.entityType === 'block') {
-            await api.toggleBlockChat(item.entityKey, !!payload.isBlocked);
-          } else {
-            // Unknown type: drop to avoid infinite retries.
-            doneIds.push(item.id);
-            continue;
+      const mutations = items.map((item) => {
+        let payload: any = {};
+        try { payload = JSON.parse(item.payload || '{}'); } catch {}
+        return { queueId: item.id, type: item.entityType, id: item.entityKey, payload };
+      });
+
+      let doneIds: number[] = [];
+      try {
+        const res = await api.applyMutations(mutations);
+        const failed = new Map<number, string>();
+        for (const r of res.results || []) {
+          if (r.ok) doneIds.push(Number(r.id));
+          else failed.set(Number(r.id), r.error || 'failed');
+        }
+        // Mark failed items with backoff.
+        for (const item of items) {
+          if (failed.has(item.id)) {
+            const backoff = Math.min(60000, 2000 * 2 ** Math.min(item.attempts, 5));
+            await syncQueueMarkFailed(item.id, failed.get(item.id) || 'failed', Date.now() + backoff).catch(() => {});
           }
-          doneIds.push(item.id);
-        } catch (err: any) {
-          const backoff = Math.min(60000, 2000 * 2 ** Math.min(item.attempts, 5));
-          await syncQueueMarkFailed(item.id, String(err?.message || err), Date.now() + backoff).catch(() => {});
+        }
+      } catch {
+        // Fallback to per-item calls if batch endpoint is unavailable.
+        for (const item of items) {
+          try {
+            const payload = JSON.parse(item.payload || '{}');
+            if (item.entityType === 'transfer') await api.markChatTransferred(item.entityKey, payload.isTransferred !== false);
+            else if (item.entityType === 'read') await api.markChatRead(item.entityKey);
+            else if (item.entityType === 'archive') await api.toggleArchiveChat(item.entityKey, !!payload.isArchived);
+            else if (item.entityType === 'block') await api.toggleBlockChat(item.entityKey, !!payload.isBlocked);
+            else if (item.entityType === 'note') await api.addContactNote(item.entityKey, payload.text);
+            else if (item.entityType === 'template') {
+              if (payload.action === 'delete' || payload.id) await api.deleteTemplate(payload.id || item.entityKey);
+              else await api.createTemplate(payload);
+            }
+            else { doneIds.push(item.id); continue; }
+            doneIds.push(item.id);
+          } catch (err: any) {
+            const backoff = Math.min(60000, 2000 * 2 ** Math.min(item.attempts, 5));
+            await syncQueueMarkFailed(item.id, String(err?.message || err), Date.now() + backoff).catch(() => {});
+          }
         }
       }
+
       await syncQueueMarkDone(doneIds).catch(() => {});
-      // Mark corresponding transfer rows synced.
       try {
         const dirtyTransfers = await cacheTransferListDirty();
         for (const t of dirtyTransfers) {
@@ -1515,6 +1542,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   // Refreshes the chat list. Each account is resolved to its own local MTProto
   // client, so chats always come from the account that actually owns them.
   const loadChats = useCallback(async (showLoading = false, force = false) => {
+    try { performance.mark('loadChats-start'); } catch {}
     const now = Date.now();
     if (loadChatsInFlightRef.current) {
       // Coalesce: remember that another refresh was requested and run one
@@ -1617,6 +1645,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       console.warn('[Inbox] Error loading chats:', err);
     } finally {
       loadChatsInFlightRef.current = false;
+      try { performance.mark('loadChats-end'); } catch {}
       if (showLoading) setLoadingChats(false);
       if (loadChatsQueuedRef.current) {
         loadChatsQueuedRef.current = false;
@@ -1624,6 +1653,38 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       }
     }
   }, [telegramAccounts, scope, debouncedQuery, fetchRepeatedIds, mergePendingNewChats]);
+
+  const loadMoreChats = useCallback(async () => {
+    if (loadingMoreChats || !hasMoreChats) return;
+    const last = (chatsRef.current || []).reduce((acc: any, c: any) => {
+      const t = c?.lastMessageAt ? new Date(c.lastMessageAt).getTime() : 0;
+      return !acc || t < (acc.lastMessageAt ? new Date(acc.lastMessageAt).getTime() : Infinity) ? c : acc;
+    }, null);
+    const before = last?.lastMessageAt ? new Date(last.lastMessageAt).toISOString() : undefined;
+    if (!before) { setHasMoreChats(false); return; }
+    setLoadingMoreChats(true);
+    try {
+      const res = await api.listChats({ scope, includeArchived: true, before, limit: 200 });
+      const fetched = res.chats || [];
+      if (fetched.length === 0) { setHasMoreChats(false); return; }
+      setHasMoreChats(fetched.length >= 200);
+      const pendingKeys = new Set(pendingNewChats.current.keys());
+      setChats((prev) => {
+        const seen = new Set(prev.map(getChatKey));
+        const merged = [...prev];
+        for (const c of fetched) {
+          const key = getChatKey(c);
+          if (key && !seen.has(key)) { seen.add(key); merged.push(c); }
+        }
+        return merged;
+      });
+      cacheChatsUpsert(fetched).catch(() => {});
+    } catch (err) {
+      console.warn('[Inbox] loadMoreChats failed:', err);
+    } finally {
+      setLoadingMoreChats(false);
+    }
+  }, [loadingMoreChats, hasMoreChats, scope]);
 
   // Manual "Retry" from the connection banner. Re-opens any account whose
   // socket dropped, then reconciles the chat list once.
@@ -1668,6 +1729,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   // Initial mount: load accounts, connect every account's local client, bulk-sync
   // dialog metadata to the DB, and subscribe to live updates per account.
   useEffect(() => {
+    try { performance.mark('inbox-mount-start'); } catch {}
     const cleanups: Array<() => void> = [];
     let isCancelled = false;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -1704,16 +1766,16 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       // the server round-trip.
       const accountsPromise = fetchAccounts();
       const cachedPromise = loadCachedChats().catch(() => [] as any[]);
-      const dbPromise = api
-        .listChats({ scope, includeArchived: true })
-        .then((res) => {
-          if (!isCancelled) setServerReachable(true);
-          return (res.chats || []) as any[];
-        })
-        .catch(() => {
-          if (!isCancelled) setServerReachable(false);
-          return [] as any[];
-        });
+      const dbPromise = (async () => {
+        const lastSync = await kvGet('last_chats_sync_at').catch(() => null);
+        const res = await api.listChats({ scope, includeArchived: true, updatedSince: lastSync || undefined, limit: 500 });
+        if (!isCancelled) setServerReachable(true);
+        if (res.serverTime) await kvSet('last_chats_sync_at', res.serverTime).catch(() => {});
+        return (res.chats || []) as any[];
+      })().catch(() => {
+        if (!isCancelled) setServerReachable(false);
+        return [] as any[];
+      });
 
       // 1. Paint cached chats first (local cache, no network needed).
       const cachedChats = await cachedPromise;
@@ -1745,6 +1807,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
           return cachedChats[0]._id || cachedChats[0].externalChatId || null;
         });
         setLoadingChats(false);
+        try { performance.mark('inbox-cached-paint'); } catch {}
       }
 
       const accounts = await accountsPromise;
@@ -1888,6 +1951,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 }
 
                 if (isOpen && !isOut && target._id) {
+                  syncQueueEnqueue('read', target._id, 'patch', {}).catch(() => {});
                   api.markChatRead(target._id).catch(() => {});
                 }
                 setChats((prev) => {
@@ -2000,6 +2064,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                     // Mirror the read state to the CRM server so the org-wide
                     // view (and other agents) stay consistent.
                     if (newUnread === 0 && c._id) {
+                      syncQueueEnqueue('read', c._id, 'patch', {}).catch(() => {});
                       api.markChatRead(c._id).catch(() => {});
                     }
                     return { ...c, unreadCount: newUnread };
@@ -2434,6 +2499,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       setShowCreateTemplate(false);
       notify('Template created!', 'success');
     } catch (err: any) {
+      syncQueueEnqueue('template', 'new', 'create', { title, body }).catch(() => {});
       notify(err.message || 'Failed to create template');
     } finally {
       setCreatingTemplate(false);
@@ -2954,6 +3020,13 @@ export default function Inbox({ role, onAddTelegram }: Props) {
               )}
             </>
           )}
+          {hasMoreChats && !loadingChats && (
+            <li className="load-more-row">
+              <button className="secondary-btn small-btn" onClick={loadMoreChats} disabled={loadingMoreChats}>
+                {loadingMoreChats ? 'Loading…' : 'Load more'}
+              </button>
+            </li>
+          )}
         </ul>
       </aside>
 
@@ -2973,6 +3046,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
             setShowCreateTemplate={setShowCreateTemplate}
             onDeleteTemplate={async (id) => {
               try {
+                syncQueueEnqueue('template', id, 'delete', { action: 'delete', id }).catch(() => {});
                 await api.deleteTemplate(id);
                 setTemplates((prev) => prev.filter((t) => t._id !== id));
               } catch (err: any) {
@@ -3639,6 +3713,7 @@ function ChatThread({
           });
         }
       }
+      syncQueueEnqueue('read', chat._id, 'patch', {}).catch(() => {});
       api.markChatRead(chat._id).catch(() => { });
     } catch (err) {
       console.warn('Error loading messages:', err);
