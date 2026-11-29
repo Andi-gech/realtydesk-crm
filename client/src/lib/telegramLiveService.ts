@@ -35,6 +35,7 @@ export interface LiveChat {
   unreadCount: number;
   isArchived: boolean;
   isBlocked: boolean;
+  readOutboxMaxId?: number;
   entity: any;
   inputEntity?: any;
 }
@@ -96,10 +97,12 @@ export async function searchChatForTmeLink(
   peer: any
 ): Promise<boolean> {
   if (!client || !client.connected || !peer) return false;
+  if (typeof peer === 'number' ? peer === 0 : String(peer).trim() === '0') return false;
   const resolvedPeer =
     typeof peer === 'string' && /^-?\d+$/.test(peer.trim())
       ? Number(peer.trim())
       : peer;
+  if (resolvedPeer === 0) return false;
   const res: any = await client.getMessages(resolvedPeer, {
     search: 't.me/',
     limit: 1,
@@ -202,7 +205,7 @@ export async function fetchLiveTelegramChats(
       try {
         const externalChatId = String(dialog.id);
         const entity: any = dialog.entity;
-        if (!externalChatId) continue;
+        if (!externalChatId || externalChatId === '0') continue;
 
         const isArchived = Boolean(
           (dialog as any)._isArchivedFromTelegram ||
@@ -265,6 +268,7 @@ export async function fetchLiveTelegramChats(
           unreadCount: dialog.unreadCount || 0,
           isArchived,
           isBlocked,
+          readOutboxMaxId: Number((dialog as any)?.dialog?.readOutboxMaxId || 0) || undefined,
           entity,
           inputEntity: dialog.inputEntity,
         });
@@ -315,6 +319,8 @@ export async function fetchLiveTelegramMessages(
   resolveCachedMedia?: (msgId: string) => string | undefined
 ): Promise<FetchMessagesResult> {
   if (!client || !client.connected || !peer) return { messages: [], hasMore: false };
+  const peerIsZero = typeof peer === 'number' ? peer === 0 : String(peer).trim() === '0';
+  if (peerIsZero) return { messages: [], hasMore: false };
 
   const limit = typeof options === 'number' ? options : (options?.limit || 100);
   const offsetId = typeof options === 'object' ? options?.offsetId : undefined;
@@ -772,7 +778,7 @@ export interface LiveSubscriptionOptions {
   /** How often to verify the socket is still alive. */
   watchdogMs?: number;
   /** Fired when Telegram reports that messages were read (inbox or outbox). */
-  onReadHistory?: (peerIds: string[], stillUnreadCount: number | undefined) => void;
+  onReadHistory?: (peerIds: string[], stillUnreadCount: number | undefined, maxId?: number, isOutbox?: boolean) => void;
 }
 
 /**
@@ -819,7 +825,9 @@ export function subscribeLiveTelegramUpdates(
       const stillUnread = (typeof update?.stillUnreadCount === 'number')
         ? update.stillUnreadCount
         : undefined;
-      options.onReadHistory?.(peerIds, stillUnread);
+      const maxId = (typeof update?.maxId === 'number') ? update.maxId : undefined;
+      const isOutbox = cls === 'UpdateReadHistoryOutbox';
+      options.onReadHistory?.(peerIds, stillUnread, maxId, isOutbox);
     } catch (err) {
       console.warn('[telegramLiveService] Error in read-history handler:', err);
     }

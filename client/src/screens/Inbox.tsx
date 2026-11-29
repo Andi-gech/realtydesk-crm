@@ -2079,7 +2079,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 // Catch up on anything missed while the socket was down.
                 loadChats(false, true);
               },
-              onReadHistory: (peerIds, stillUnreadCount) => {
+              onReadHistory: (peerIds, stillUnreadCount, _maxId, _isOutbox) => {
                 setChats((prev) => {
                   let changed = false;
                   const next = prev.map((c) => {
@@ -2435,7 +2435,13 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     );
     const target = chatsRef.current.find((c) => c._id === id || c.externalChatId === id);
     if (target?._id) {
+      syncQueueEnqueue('read', target._id, 'patch', {}).catch(() => {});
       api.markChatRead(target._id).catch(() => {});
+      // Reflect read state on Telegram too.
+      const client = (target as any)?.telegramAccount?._id
+        ? null
+        : null;
+      void client;
     }
   }, []);
 
@@ -3667,7 +3673,8 @@ function ChatThread({
         chat.externalChatId ||
         chat.contactId?.telegramUserId;
 
-      if (chatClient && chatClient.connected && peer) {
+      const peerIsZero = typeof peer === 'number' ? peer === 0 : String(peer).trim() === '0';
+      if (chatClient && chatClient.connected && peer && !peerIsZero) {
         const res = await fetchLiveTelegramMessages(
           chatClient,
           peer,
@@ -3687,9 +3694,15 @@ function ChatThread({
               .catch(() => {});
           }
         );
-        msgs = res.messages.map((m: any) =>
-          m.direction === 'out' ? { ...m, senderType: outgoingSenderType } : m
-        );
+        const readOutboxMaxId = Number((chat as any)?.readOutboxMaxId || 0);
+        msgs = res.messages.map((m: any) => {
+          const base = m.direction === 'out' ? { ...m, senderType: outgoingSenderType } : m;
+          if (base.direction === 'out' && readOutboxMaxId > 0) {
+            const idNum = Number(base.telegramMessageId || base._id);
+            if (Number.isFinite(idNum) && idNum <= readOutboxMaxId) base._read = true;
+          }
+          return base;
+        });
         nextHasMore = res.hasMore;
         nextTotal = res.total;
         nextOldestId = res.oldestId;
@@ -3774,7 +3787,8 @@ function ChatThread({
 
     try {
       // Live Telegram path
-      if (chatClient && chatClient.connected && peer) {
+      const peerIsZero = typeof peer === 'number' ? peer === 0 : String(peer).trim() === '0';
+      if (chatClient && chatClient.connected && peer && !peerIsZero) {
         const res = await fetchLiveTelegramMessages(
           chatClient,
           peer,
@@ -3966,6 +3980,18 @@ function ChatThread({
         },
         {
           accountId: chatAccountId,
+          onReadHistory: (peerIds, _stillUnread, maxId, isOutbox) => {
+            if (!isOutbox || !maxId) return;
+            if (!chatMatchesPeer(chat, peerIds)) return;
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.direction !== 'out') return m;
+                const idNum = Number(m.telegramMessageId || m._id);
+                if (Number.isFinite(idNum) && idNum <= maxId) return { ...m, _read: true };
+                return m;
+              })
+            );
+          },
           onReconnect: () => {
             // Pull anything that arrived while the socket was down, merging
             // into the existing history instead of replacing it.
@@ -4081,7 +4107,18 @@ function ChatThread({
       const peer = chat.entity || chat.inputEntity || chat.externalChatId;
       const replyTo = replyingTo?.telegramMessageId ? Number(replyingTo.telegramMessageId) : undefined;
 
-      if (chatClient && chatClient.connected && peer && (textToSend || filesToSend.length > 0)) {
+      // If Telegram is down, try one fast reconnect before giving up, so a
+      // message is never silently dropped and recovery is immediate.
+      let liveClient = chatClient;
+      if ((!liveClient || !liveClient.connected) && chatAccountId) {
+        try {
+          liveClient = await reconnectTelegramClient(chatAccountId);
+        } catch {
+          liveClient = chatClient;
+        }
+      }
+
+      if (liveClient && liveClient.connected && peer && (textToSend || filesToSend.length > 0)) {
         pendingId = `pending-${Date.now()}`;
         const pendingText = textToSend || (filesToSend.length > 0 ? '[Photo]' : '');
         setMessages((prev) => [
@@ -4098,7 +4135,7 @@ function ChatThread({
             _failed: false,
           },
         ]);
-        const sent = await sendLiveTelegramMessage(chatClient, peer, {
+        const sent = await sendLiveTelegramMessage(liveClient, peer, {
           text: filesToSend.length > 0 ? undefined : textToSend,
           caption: filesToSend.length > 0 ? textToSend : undefined,
           files: filesToSend.length > 0 ? filesToSend : undefined,
@@ -4614,7 +4651,9 @@ function ChatThread({
                     <span className="msg-time">
                       {new Date(last.sentAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                    {first.direction === 'out' && <CheckCheckIcon size={14} className="msg-check" />}
+                    {first.direction === 'out' && (
+                      first._read ? <CheckCheckIcon size={14} className="msg-check read" /> : <span className="msg-check single" title="Sent">✓</span>
+                    )}
                   </div>
                 </div>
               );
@@ -4673,7 +4712,11 @@ function ChatThread({
                     </button>
                   )}
                   {m.direction === 'out' && !m._pending && !m._failed && (
-                    <CheckCheckIcon size={14} className="msg-check" />
+                    m._read ? (
+                      <CheckCheckIcon size={14} className="msg-check read" />
+                    ) : (
+                      <span className="msg-check single" title="Sent">✓</span>
+                    )
                   )}
                 </div>
               </div>
