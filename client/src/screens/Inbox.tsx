@@ -1741,7 +1741,11 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   useEffect(() => {
     const refresh = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      loadChats(false);
+      const now = Date.now();
+      // Avoid a full inbox reload on every quick alt-tab; only reconcile if stale.
+      if (now - lastLoadChatsAtRef.current > 30000) {
+        loadChats(false);
+      }
       fetchRepeatedIds();
       flushSyncQueue();
     };
@@ -2077,7 +2081,9 @@ export default function Inbox({ role, onAddTelegram }: Props) {
               },
               onReconnect: () => {
                 // Catch up on anything missed while the socket was down.
-                loadChats(false, true);
+                // Avoid forced full reload storms when multiple accounts flap.
+                const stale = Date.now() - lastLoadChatsAtRef.current > 15000;
+                loadChats(false, stale);
               },
               onReadHistory: (peerIds, stillUnreadCount, _maxId, _isOutbox) => {
                 setChats((prev) => {
