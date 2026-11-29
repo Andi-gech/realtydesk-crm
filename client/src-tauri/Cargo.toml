@@ -1,6 +1,6 @@
 [package]
 name = "realtydesk"
-version = "1.8.0"
+version = "1.10.0"
 description = "RealtyDesk CRM desktop client"
 edition = "2021"
 

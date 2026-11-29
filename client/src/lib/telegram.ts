@@ -580,7 +580,7 @@ export async function getActiveTelegramClient(telegramAccountId: string): Promis
     f.count += 1;
     clientFailures.set(telegramAccountId, f);
     // After long/stuck disconnection, recreate the client instance from session.
-    if (f.count >= 4 || Date.now() - f.firstAt > 90_000) {
+    if (f.count >= 2 || Date.now() - f.firstAt > 20_000) {
       console.warn('[telegram] Resetting stale client after repeated failures:', telegramAccountId);
       await resetStaleClient(telegramAccountId, cached);
     }
@@ -617,7 +617,7 @@ export async function reconnect(telegramAccountId: string): Promise<TelegramClie
       const f = clientFailures.get(telegramAccountId) || { count: 0, firstAt: Date.now() };
       f.count += 1;
       clientFailures.set(telegramAccountId, f);
-      if (f.count >= 4 || Date.now() - f.firstAt > 90_000) {
+      if (f.count >= 2 || Date.now() - f.firstAt > 20_000) {
         console.warn('[telegram] Resetting stale client after repeated failures:', telegramAccountId);
         await resetStaleClient(telegramAccountId, cached);
       }
