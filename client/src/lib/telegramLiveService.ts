@@ -1,4 +1,5 @@
 import { TelegramClient, Api } from 'telegram';
+import { CustomFile } from 'telegram/client/uploads';
 import { getInputMedia } from 'telegram/Utils';
 import { NewMessage } from 'telegram/events';
 import { Raw } from 'telegram/events';
@@ -151,18 +152,25 @@ export async function fetchLiveTelegramChats(
       } catch {}
     })();
 
-    // 2. Fetch main dialogs first (fast), then archived (best-effort, short
-    // timeout) without letting the archived batch gate the main result.
-    const mainLimit = Math.min(limit, 60);
-    const archivedLimit = Math.min(limit, 20);
-    const mainDialogs = await withTimeout(client.getDialogs({ limit: mainLimit }), 20000)
+    // Fetch main dialogs (all recent) then archived (best-effort). Keep the
+    // original, generous limits so the inbox shows every conversation, not
+    // just the first page.
+    const archivedLimit = Math.min(limit, 30);
+    let mainDialogs = await withTimeout(client.getDialogs({ limit }), 45000)
       .then((r) => r || [])
-      .catch(() => []);
+      .catch(() => [] as any[]);
+    // Slow-link fallback: if the deep page timed out, still show the first
+    // page instead of an empty inbox.
+    if (mainDialogs.length === 0 && limit > 100) {
+      mainDialogs = await withTimeout(client.getDialogs({ limit: 100 }), 20000)
+        .then((r) => r || [])
+        .catch(() => [] as any[]);
+    }
     let archivedDialogs: any[] = [];
     try {
       archivedDialogs = await withTimeout(
         client.getDialogs({ folder: 1, limit: archivedLimit }),
-        5000
+        20000
       )
         .then((r) => r || [])
         .catch(() => []);
@@ -218,7 +226,7 @@ export async function fetchLiveTelegramChats(
         let avatarUrl: string | undefined = getCachedAvatar(externalChatId) || undefined;
         if (!avatarUrl && entity && (entity.photo || entity.className === 'User' || entity.className === 'Chat')) {
           // Download in background without blocking loop
-          if (i < 20) {
+          if (i < 12) {
             downloadAndCacheAvatar(client, entity, externalChatId).catch(() => {});
           }
         }
@@ -272,14 +280,17 @@ export async function fetchLiveTelegramChats(
       return timeB - timeA;
     });
 
-    // Hydrate remaining avatars progressively in background
+    // Hydrate the next screenful of avatars in the background, at low
+    // concurrency. Downloading hundreds at once saturated slow links and
+    // competed with message sync; the rest fall back to initials until the
+    // next refresh.
     setTimeout(() => {
-      for (let i = 20; i < dialogs.length; i++) {
-        const d = dialogs[i];
-        if (d?.entity && !getCachedAvatar(String(d.id))) {
-          downloadAndCacheAvatar(client, d.entity, String(d.id)).catch(() => {});
-        }
-      }
+      const pending = dialogs
+        .slice(12, 120)
+        .filter((d) => d?.entity && !getCachedAvatar(String(d.id)));
+      runWithConcurrency(pending, 3, async (d: any) => {
+        await downloadAndCacheAvatar(client, d.entity, String(d.id)).catch(() => {});
+      }).catch(() => {});
     }, 1500);
 
     return liveChats;
@@ -300,7 +311,8 @@ export async function fetchLiveTelegramMessages(
     limit?: number;
     offsetId?: number;
   } | number = 100,
-  onMediaDownloaded?: (msgId: string, dataUrl: string) => void
+  onMediaDownloaded?: (msgId: string, dataUrl: string) => void,
+  resolveCachedMedia?: (msgId: string) => string | undefined
 ): Promise<FetchMessagesResult> {
   if (!client || !client.connected || !peer) return { messages: [], hasMore: false };
 
@@ -410,10 +422,24 @@ export async function sendTelegramFilesRaw(
   files: File[],
   options: { caption?: string; replyTo?: number; forceDocument?: boolean } = {}
 ): Promise<any[]> {
-  const inputFiles = (files || []).filter(Boolean).map((f, i) => {
-    if (f instanceof File && f.name) return f;
-    try { return new File([f], `photo-${i + 1}.jpg`, { type: (f as any)?.type || 'image/jpeg' }); } catch { return f; }
-  });
+  const inputFiles = await Promise.all(
+    (files || []).filter(Boolean).map(async (f, i) => {
+      if (f instanceof CustomFile) return f;
+      let fileObj: any = f;
+      if (!(f instanceof File)) {
+        try {
+          fileObj = new File([f], `photo-${i + 1}.jpg`, { type: (f as any)?.type || 'image/jpeg' });
+        } catch {
+          fileObj = f;
+        }
+      }
+      if (fileObj instanceof File) {
+        const buf = await fileObj.arrayBuffer();
+        return new CustomFile(fileObj.name || `photo-${i + 1}.jpg`, fileObj.size, '', buf as any);
+      }
+      return fileObj;
+    })
+  );
   const caption = String(options.caption || '').trim();
   const replyTo = options.replyTo ? Number(options.replyTo) : undefined;
 

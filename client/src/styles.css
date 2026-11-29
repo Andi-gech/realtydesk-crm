@@ -30,22 +30,22 @@
   --on-dark: #f7f8f8;
 
   /* The one hue. Data, status, the selected row's bar, one control. */
-  --accent: #3898b0;
-  --accent-strong: #4ab0c9;
-  --accent-tint: #173038;
-  --accent-tint-strong: #234652;
+  --accent: #4f8cff;
+  --accent-strong: #6ba0ff;
+  --accent-tint: #1a2540;
+  --accent-tint-strong: #23315a;
 
   --positive: #34d399;
-  --pill-positive-bg: #113326;
+  --pill-positive-bg: #0f2e22;
   --pill-positive-ink: #6ee7b7;
   --negative: #f87171;
-  --pill-negative-bg: #3b181b;
+  --pill-negative-bg: #2e1518;
   --pill-negative-ink: #fca5a5;
   --warning: #fbbf24;
-  --pill-warning-bg: #332712;
-  --pill-warning-border: #664d1a;
+  --pill-warning-bg: #2a2010;
+  --pill-warning-border: #5a4418;
   --pill-warning-ink: #fde68a;
-  --pill-neutral-bg: #262b34;
+  --pill-neutral-bg: #222831;
   --pill-neutral-ink: #d1d5db;
 
   /* Metrics */
@@ -102,10 +102,10 @@
   --on-dark: #f7f8f8;
 
   /* The one hue. Data, status, the selected row's bar, one control. */
-  --accent: #1b6c80;
-  --accent-strong: #14596a;
-  --accent-tint: #eaf2f4;
-  --accent-tint-strong: #d8e7ea;
+  --accent: #2563eb;
+  --accent-strong: #1d4ed8;
+  --accent-tint: #eff4ff;
+  --accent-tint-strong: #dbeafe;
 
   --positive: #1e7b4f;
   --pill-positive-bg: #dcfae5;
@@ -120,14 +120,50 @@
   --pill-neutral-ink: #353736;
 }
 
-/* --------------------------------------------------------------------------
-   Base
-   -------------------------------------------------------------------------- */
+/* Browser surfaces — theme the parts we did not draw. */
+::selection {
+  background: var(--accent-tint-strong, #234652);
+  color: var(--text);
+}
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--control) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--control);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+  background-clip: padding-box;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+input, textarea {
+  caret-color: var(--accent);
+}
+
+.tabular-nums, .list-count, .msg-time {
+  font-variant-numeric: tabular-nums;
 }
 
 html,
@@ -139,6 +175,8 @@ body,
 html {
   background: var(--frame);
   -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 body {
@@ -416,6 +454,25 @@ img {
 .icon-btn:hover {
   background: var(--raised);
   color: var(--text);
+}
+
+/* Icon buttons render inline SVGs, never glyph text. Keep them optically
+   centred and out of the click-target's hit testing. */
+.icon-btn > svg,
+.conn-strip-retry > svg,
+.daily-stats-refresh > svg,
+.template-delete-btn > svg,
+.media-preview-nav > svg,
+.msg-retry-btn > svg {
+  display: block;
+  pointer-events: none;
+}
+
+.tpl-media-icon {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 4px;
+  opacity: 0.85;
 }
 
 .button-group {
@@ -1265,6 +1322,72 @@ label > .form-hint {
   border-radius: 50%;
   flex: none;
   background: #d97706;
+}
+
+.conn-status-pair {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+
+.conn-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.conn-status-pill.green {
+  color: #15803d;
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.conn-status-pill.green .conn-status-dot {
+  background: #22c55e;
+}
+
+.conn-status-pill.yellow {
+  color: #a16207;
+  border-color: #fde047;
+  background: #fefce8;
+}
+
+.conn-status-pill.yellow .conn-status-dot {
+  background: #eab308;
+}
+
+.conn-status-pill.red {
+  color: #b91c1c;
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.conn-status-pill.red .conn-status-dot {
+  background: #ef4444;
+}
+
+.conn-status-pill.neutral {
+  color: var(--faint);
+}
+
+.conn-status-pill.neutral .conn-status-dot {
+  background: #b7b9b5;
+}
+
+.conn-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: #b7b9b5;
 }
 
 .conn-banner-dot.live {
@@ -2232,11 +2355,11 @@ label > .form-hint {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 20px 20px 8px;
+  padding: 20px 20px 12px;
   background: var(--raised);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .load-older-banner {
@@ -2288,13 +2411,11 @@ label > .form-hint {
 .message-bubble {
   position: relative;
   max-width: min(68%, 560px);
-  padding: 8px 11px 6px;
+  padding: 8px 12px 6px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   background: var(--surface);
   contain: layout paint style;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 72px;
   animation: msg-in 170ms var(--ease-out) both;
 }
 
@@ -2303,20 +2424,23 @@ label > .form-hint {
   border-color: var(--accent-tint-strong);
   border-bottom-right-radius: 4px;
   background: var(--accent-tint);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
 .message-bubble.in {
   align-self: flex-start;
   border-bottom-left-radius: 4px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .bubble-text {
   margin: 0;
   color: var(--text);
   font-size: 13.5px;
-  line-height: 1.45;
+  line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .bubble-translation {
@@ -2386,9 +2510,9 @@ label > .form-hint {
 .bubble-media-img {
   display: block;
   width: 100%;
-  max-height: 280px;
-  aspect-ratio: 16 / 9;
-  object-fit: cover;
+  max-height: 320px;
+  object-fit: contain;
+  background: var(--active);
   transition: opacity var(--t-hover) ease;
 }
 
@@ -2466,7 +2590,8 @@ label > .form-hint {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background: var(--active);
   transition: opacity var(--t-hover) ease;
 }
 
@@ -2584,6 +2709,35 @@ label > .form-hint {
   color: var(--muted);
   font-size: 13px;
   text-align: center;
+}
+
+/* Date separators between messages */
+.message-date-sep {
+  align-self: center;
+  margin: 10px 0 6px;
+  padding: 3px 12px;
+  border-radius: 10px;
+  background: var(--active);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+
+/* Visual grouping: add margin between direction changes */
+.message-bubble.in + .message-bubble.out,
+.message-bubble.out + .message-bubble.in {
+  margin-top: 8px;
+}
+
+/* Consecutive same-direction bubbles: soften the radius for visual grouping */
+.message-bubble.in + .message-bubble.in {
+  border-top-left-radius: 6px;
+}
+
+.message-bubble.out + .message-bubble.out {
+  border-top-right-radius: 6px;
 }
 
 /* Composer -------------------------------------------------------------- */
@@ -4587,4 +4741,24 @@ label > .form-hint {
   color: var(--faint, var(--muted));
   text-align: center;
   margin: 0;
+}
+
+.conn-status-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 4px 14px;
+}
+
+.conn-strip-retry {
+  border: none;
+  background: none;
+  color: var(--faint);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.conn-strip-retry:hover {
+  color: var(--text);
 }

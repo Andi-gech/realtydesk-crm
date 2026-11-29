@@ -213,3 +213,169 @@ export async function loadCachedMessages(
 export async function clearLocalCache(): Promise<void> {
   await safeInvoke('cache_clear', {}, 12000);
 }
+
+// ---------------------------------------------------------------------------
+// Offline-first helpers: kv, upsert, transfer state, repeated leads, sync queue
+// ---------------------------------------------------------------------------
+
+export async function kvGet(key: string): Promise<string | null> {
+  return (await safeInvoke<string>('kv_get', { key }, 8000)) ?? null;
+}
+
+export async function kvSet(key: string, value: string): Promise<void> {
+  await safeInvoke('kv_set', { key, value }, 8000);
+}
+
+/** Upsert chats without replacing the whole table. Preserves dirty flags. */
+export async function cacheChatsUpsert(chats: any[]): Promise<void> {
+  if (!Array.isArray(chats) || chats.length === 0) return;
+  const rows: Array<Record<string, unknown>> = [];
+  for (const chat of chats.slice(0, MAX_CACHED_CHATS)) {
+    try {
+      const light = stripChatForCache(chat);
+      rows.push({
+        key: chatCacheKey(chat),
+        accountId: String(chat?.telegramAccountId?._id || chat?.telegramAccountId || '') || null,
+        name: chatDisplayName(chat),
+        preview: String(chat?.lastMessagePreview || ''),
+        username: String(chat?.contactId?.username || ''),
+        phone: String(chat?.contactId?.phoneNumber || ''),
+        payload: JSON.stringify(light),
+      });
+    } catch {}
+  }
+  if (rows.length === 0) return;
+  await safeInvoke('cache_chats_upsert', { rows }, 12000);
+}
+
+export async function cacheChatsMarkDirty(key: string, dirty: boolean): Promise<void> {
+  await safeInvoke('cache_chats_mark_dirty', { key, dirty }, 8000);
+}
+
+export async function cacheChatsDelete(keys: string[]): Promise<void> {
+  if (!Array.isArray(keys) || keys.length === 0) return;
+  await safeInvoke('cache_chats_delete', { keys }, 12000);
+}
+
+export interface TransferStateRow {
+  chatKey: string;
+  isTransferred: boolean;
+  transferLink?: string | null;
+  markedAt?: number | null;
+  markedBy?: string | null;
+  synced: boolean;
+  updatedAt: number;
+}
+
+export async function cacheTransferSet(
+  chatKey: string,
+  isTransferred: boolean,
+  transferLink?: string | null,
+  markedBy?: string | null,
+  synced = false
+): Promise<void> {
+  await safeInvoke('cache_transfer_set', { chatKey, isTransferred, transferLink, markedBy, synced }, 8000);
+}
+
+export async function cacheTransferGet(chatKey: string): Promise<TransferStateRow | null> {
+  const raw = await safeInvoke<string>('cache_transfer_get', { chatKey }, 8000);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+export async function cacheTransferList(): Promise<TransferStateRow[]> {
+  const rows = await safeInvoke<string[]>('cache_transfer_list', {}, 8000);
+  return (rows || []).map((r) => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean) as TransferStateRow[];
+}
+
+export async function cacheTransferListDirty(): Promise<TransferStateRow[]> {
+  const rows = await safeInvoke<string[]>('cache_transfer_list_dirty', {}, 8000);
+  return (rows || []).map((r) => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean) as TransferStateRow[];
+}
+
+export async function cacheTransferMarkSynced(chatKey: string, synced: boolean): Promise<void> {
+  await safeInvoke('cache_transfer_mark_synced', { chatKey, synced }, 8000);
+}
+
+export interface RepeatedLeadRow {
+  leadKey: string;
+  chatKeys: string; // JSON array
+  count: number;
+  collisionMap: string; // JSON
+  isRepeated: boolean;
+  computedAt: number;
+  source: string;
+}
+
+export async function cacheRepeatedSet(
+  leadKey: string,
+  chatKeys: string[],
+  count: number,
+  collisionMap: any,
+  isRepeated: boolean,
+  source: 'local' | 'server' = 'local'
+): Promise<void> {
+  await safeInvoke('cache_repeated_set', {
+    leadKey,
+    chatKeysJson: JSON.stringify(chatKeys),
+    count,
+    collisionJson: JSON.stringify(collisionMap || {}),
+    isRepeated,
+    source,
+  }, 8000);
+}
+
+export async function cacheRepeatedList(): Promise<RepeatedLeadRow[]> {
+  const rows = await safeInvoke<string[]>('cache_repeated_list', {}, 8000);
+  return (rows || []).map((r) => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean) as RepeatedLeadRow[];
+}
+
+export async function cacheRepeatedClear(): Promise<void> {
+  await safeInvoke('cache_repeated_clear', {}, 8000);
+}
+
+export interface SyncQueueItem {
+  id: number;
+  entityType: string;
+  entityKey: string;
+  operation: string;
+  payload: string;
+  attempts: number;
+  nextRetryAt: number;
+  createdAt: number;
+  lastError?: string | null;
+}
+
+export async function syncQueueEnqueue(
+  entityType: string,
+  entityKey: string,
+  operation: string,
+  payload: any
+): Promise<number | null> {
+  const id = await safeInvoke<number>('sync_queue_enqueue', {
+    entityType,
+    entityKey,
+    operation,
+    payload: typeof payload === 'string' ? payload : JSON.stringify(payload),
+  }, 8000);
+  return id ?? null;
+}
+
+export async function syncQueueList(limit = 100): Promise<SyncQueueItem[]> {
+  const rows = await safeInvoke<string[]>('sync_queue_list', { limit }, 8000);
+  return (rows || []).map((r) => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean) as SyncQueueItem[];
+}
+
+export async function syncQueueMarkDone(ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  await safeInvoke('sync_queue_mark_done', { ids }, 8000);
+}
+
+export async function syncQueueMarkFailed(id: number, error: string, nextRetryAt: number): Promise<void> {
+  await safeInvoke('sync_queue_mark_failed', { id, error, nextRetryAt }, 8000);
+}
+
+export async function syncQueueCount(): Promise<number> {
+  const n = await safeInvoke<number>('sync_queue_count', {}, 8000);
+  return n ?? 0;
+}

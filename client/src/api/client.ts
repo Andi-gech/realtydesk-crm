@@ -16,10 +16,14 @@ export function registerAuthFailureHandler(handler: () => void) {
 async function request<T>(path: string, options: RequestInit = {}, isRetry = false, attempt = 0): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const isGet = method === 'GET';
+  // Reads (chat lists, message pages) can be large on a slow link; writes stay
+  // snappy so a failed action surfaces quickly. The UI never blocks on this
+  // because chat lists are published progressively.
+  const timeoutMs = isGet ? 15000 : 10000;
   const controller = new AbortController();
   const timer = setTimeout(() => {
-    controller.abort(new Error('Request timed out after 10 seconds'));
-  }, 10000);
+    controller.abort(new Error(`Request timed out after ${timeoutMs / 1000} seconds`));
+  }, timeoutMs);
 
   try {
     const { accessToken } = await loadAuthTokens();

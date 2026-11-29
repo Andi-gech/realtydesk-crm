@@ -1,0 +1,156 @@
+REALTYDESK CRM
+SERVER-AS-STORAGE / TELEGRAM-FIRST ARCHITECTURE PLAN
+====================================================
+
+Date: 2026-11-29
+Status: AWAITING APPROVAL - no application code has been changed.
+Motivation: user reports the app feels tied to the RealtyDesk server and wants
+live Telegram data to be the primary source, with the RealtyDesk server used only
+as storage/fallback when live Telegram data is unavailable.
+
+----------------------------------------------------------------
+1. CURRENT FLOW (what happens today on launch)
+----------------------------------------------------------------
+Inbox mount effect (client/src/screens/Inbox.tsx):
+  1. fetchRepeatedIds()          -> server
+  2. fetchAccounts()             -> server (account list)
+  3. loadCachedChats()           -> local SQLite (parallel with 2)
+  4. api.listChats()             -> server (chat list, up to 1000 rows)
+  5. For each account:
+       getLiveClient()           -> local keychain + Telegram MTProto
+       fetchLiveTelegramChats()  -> Telegram (dialogs)
+       subscribeLiveTelegramUpdates()
+  6. Bulk sync live dialogs -> server (api.syncBatchMessages)
+  7. Merge live + db chats, setChats
+
+Problems:
+  - Steps 1, 2, 4 block the inbox from showing Telegram data; if the server
+    is slow/down, the whole inbox stalls even though Telegram is reachable.
+  - The server chat list (step 4) is treated as authoritative for the first
+    paint, so a fresh Telegram chat can be hidden until the server catches up.
+  - Account list comes from the server, but MTProto sessions live locally, so
+    an account known locally may not be known to the server yet.
+  - Repeated-client detection and counters depend on server round-trips.
+
+----------------------------------------------------------------
+2. TARGET FLOW (Telegram-first, server as storage)
+----------------------------------------------------------------
+Inbox mount effect:
+  1. Paint from local cache immediately (SQLite/localStorage) - no network.
+  2. In parallel, with NO await between them:
+       a. Connect every locally known Telegram account (keychain sessions).
+       b. Fetch live dialogs from Telegram (per account, as they connect).
+       c. Fetch the server account list + chat list + repeated-ids IN THE
+          BACKGROUND (non-blocking).
+  3. Merge live Telegram dialogs into the list as they arrive (progressive).
+  4. When server data arrives, MERGE it (do not replace) - server fills in
+     CRM metadata (notes, tags, archive, transfer flags, collision labels)
+     that Telegram does not carry.
+  5. If Telegram is unreachable for an account, fall back to that account's
+     server-stored chats (and the local cache) so the inbox is never empty.
+  6. Repeated-client detection: compute locally from the merged live list
+     first (by contact phone/userId across accounts); refine with the server's
+     authoritative answer when it arrives.
+  7. Bulk sync (live dialogs -> server) runs in the background and never
+     blocks the UI; failures are queued and retried (already implemented).
+
+Rule: Telegram is the source of truth for "what conversations exist and their
+latest message". The server is the source of truth for "CRM state" (notes,
+tags, archive, transfer, collision labels, counters). The client merges both.
+
+----------------------------------------------------------------
+3. PHASES
+----------------------------------------------------------------
+
+Phase A - Decouple server calls from the first paint (1-2 days, low risk)
+  [ ] Move fetchAccounts() and api.listChats() off the critical path: start
+      them in parallel with Telegram connects but do not await before painting.
+  [ ] Paint from local cache + live Telegram dialogs only; server chat list
+      is merged when it resolves.
+  [ ] Keep a "server syncing..." indicator instead of a blocking spinner.
+  [ ] Files: Inbox.tsx mount effect.
+
+Phase B - Local account registry (1 day, low risk)
+  [ ] Keep a local list of linked accounts (already in keychain) so the inbox
+      can start Telegram connects before the server answers.
+  [ ] Reconcile with the server account list in the background; add/remove
+      accounts as the server confirms.
+  [ ] Files: telegram.ts, Inbox.tsx.
+
+Phase C - Fallback to server storage (1-2 days, medium risk)
+  [ ] If an account's Telegram session is missing/dead, show that account's
+      server-stored chats (from api.listChats filtered by telegramAccountId)
+      instead of an empty list.
+  [ ] Mark those chats visually as "saved history" (already have a pill).
+  [ ] Sending is disabled for fallback chats until Telegram reconnects.
+  [ ] Files: Inbox.tsx, telegramLiveService.ts.
+
+Phase D - Local repeated-client detection (1 day, low risk)
+  [ ] Compute repeated contacts locally from the merged live list by
+      (telegramUserId or phoneNumber) across accounts, so the badge works
+      offline and before the server answers.
+  [ ] Replace the server answer when it arrives (authoritative).
+  [ ] Files: Inbox.tsx.
+
+Phase E - Counters become local-first (1 day, medium risk)
+  [ ] Daily incoming/archived/transferred counters already use localStorage;
+      keep them, but seed "known clients" from live Telegram dialogs first
+      and from the server list second.
+  [ ] No server round-trip required to show today's counters.
+  [ ] Files: Inbox.tsx (already mostly done).
+
+Phase F - Remove blocking server gates from thread view (0.5 day, low risk)
+  [ ] ChatThread already falls back to api.chatMessages() when Telegram is
+      down; keep that, but try Telegram first and only hit the server when
+      Telegram is unavailable.
+  [ ] Files: Inbox.tsx (ChatThread.fetchMessages).
+
+----------------------------------------------------------------
+4. WHAT STAYS ON THE SERVER (not changed)
+----------------------------------------------------------------
+  - Authentication (JWT, refresh).
+  - Account registry (which accounts belong to the org).
+  - CRM state: notes, tags, archive, transfer flags, collision labels.
+  - Templates.
+  - Repeated-ids authoritative answer (refinement only).
+  - Bulk sync endpoint (live -> server, background).
+
+The server is never removed; it becomes a background storage/refinement
+layer instead of a launch gate.
+
+----------------------------------------------------------------
+5. RISKS & GUARDRAILS
+----------------------------------------------------------------
+  - Offline-first inbox: must still show something. Local cache + server
+    fallback cover this.
+  - Race conditions between live merge and server merge: use mergeChatLists
+    (already exists) with monotonic versioning.
+  - Counters: local-first can drift from server; reconcile on next sync.
+  - Repeated detection: local heuristic may differ from server; server wins
+    when available.
+  - Each phase must pass tsc + build + manual test matrix.
+
+----------------------------------------------------------------
+6. ROLLOUT
+----------------------------------------------------------------
+  Recommended order: A -> D -> F -> B -> C -> E
+  (A and D give the biggest perceived speed win with least risk.)
+
+----------------------------------------------------------------
+7. APPROVAL
+----------------------------------------------------------------
+Approve (write X):
+
+  [ ] Phase A only (decouple server from first paint)
+  [ ] Phases A + D + F (Telegram-first inbox + local repeated + thread fallback)
+  [ ] Phases A + D + F + B + C + E (full server-as-storage)
+  [ ] All phases + remove server chat list dependency entirely
+
+Additional instructions / exclusions:
+______________________________________________________________
+______________________________________________________________
+
+Approved by: ______________________________   Date: ____________
+"@
+[System.IO.File]::WriteAllText("C:\Users\HP\Downloads\realtydesk-crm\realtydesk-crm\SERVER_STORAGE_PLAN.txt", $content)
+Write-Host "written"

@@ -12,11 +12,28 @@ import { registerNotificationClickHandler, notifyNewMessage, sendTestNotificatio
 import { useVirtualRows } from '../lib/useVirtualRows';
 import {
   cacheChats as cacheChatsToDb,
+  cacheChatsUpsert,
   loadCachedChats,
   searchCachedChatIds,
   cacheMessages as cacheMessagesToDb,
   loadCachedMessages,
   chatCacheKey,
+  cacheTransferSet,
+  cacheTransferGet,
+  cacheTransferList,
+  cacheTransferListDirty,
+  cacheTransferMarkSynced,
+  cacheChatsMarkDirty,
+  cacheRepeatedSet,
+  cacheRepeatedList,
+  cacheRepeatedClear,
+  syncQueueEnqueue,
+  syncQueueList,
+  syncQueueMarkDone,
+  syncQueueMarkFailed,
+  syncQueueCount,
+  kvGet,
+  kvSet,
 } from '../lib/localDb';
 import {
   getLiveClient,
@@ -56,7 +73,17 @@ import {
   AlertTriangleIcon,
   TrashIcon,
   RepeatIcon,
+  RefreshIcon,
+  ResetIcon,
+  ChevronRightIcon,
+  PlusIcon,
+  UsersIcon,
+  DownloadIcon,
 } from '../components/Icons';
+
+// Telegram dialog page size. Large enough to show every real conversation in
+// one pass; archived dialogs are fetched separately and best-effort.
+const TELEGRAM_DIALOG_LIMIT = 500;
 
 function formatTelegramTime(dateStr?: string) {
   if (!dateStr) return '';
@@ -227,19 +254,19 @@ function ContactNotesDrawer({
           <form onSubmit={handleAddNote} className="note-form">
             <textarea
               rows={3}
-              placeholder="Record lead budget, property criteria, timeline, or call notesΓÇª"
+              placeholder="Record lead budget, property criteria, timeline, or call notes…"
               value={newNote}
               onChange={(e) => setNewNote(e.target.value)}
               disabled={submitting}
             />
             <button type="submit" className="primary-btn small-btn" disabled={submitting || !newNote.trim()}>
-              {submitting ? 'SavingΓÇª' : 'Add Note'}
+              {submitting ? 'Saving…' : 'Add Note'}
             </button>
           </form>
 
           <div className="notes-list">
             {loading ? (
-              <p className="loading-notes">Loading CRM notesΓÇª</p>
+              <p className="loading-notes">Loading CRM notes…</p>
             ) : notes.length === 0 ? (
               <p className="empty-notes">No CRM notes recorded yet.</p>
             ) : (
@@ -409,7 +436,7 @@ function writeDailyStatEntry(key: string, entry: DailyStatEntry): void {
 }
 
 // On narrow screens the thread overlays the list, so we must not auto-open a
-// conversation on load ΓÇö the user should land on the conversation list instead.
+// conversation on load — the user should land on the conversation list instead.
 function isNarrowViewport(): boolean {
   return typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches;
 }
@@ -715,7 +742,7 @@ function RepeatedIndicator({
       <button
         type="button"
         className="repeated-icon-pill"
-        title="Repeated lead ΓÇö click or hover for details"
+        title="Repeated lead — click or hover for details"
         onClick={togglePin}
       >
         <RepeatIcon size={size === 'md' ? 13 : 11} className="repeated-svg-icon" />
@@ -759,7 +786,7 @@ function RepeatedIndicator({
             </div>
 
             <div className="popover-footer">
-              <span>Archived chats are excluded ΓÇó Coordinate replies internally</span>
+              <span>Archived chats are excluded • Coordinate replies internally</span>
             </div>
           </div>,
           document.body
@@ -886,23 +913,31 @@ type Props = {
 
 const TRANSFERRED_IDS_KEY = 'rd_transferred_ids';
 
+// Parsed once and reused. Reading + JSON-parsing localStorage for every chat on
+// every render was a measurable main-thread cost on large inboxes.
+let transferredIdsCache: Set<string> | null = null;
+
 function getTransferredIds(): Set<string> {
+  if (transferredIdsCache) return transferredIdsCache;
   try {
     const raw = localStorage.getItem(TRANSFERRED_IDS_KEY);
-    if (!raw) return new Set();
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return new Set();
-    return new Set(arr.map(String));
+    const arr = raw ? JSON.parse(raw) : [];
+    transferredIdsCache = new Set(
+      Array.isArray(arr) ? arr.map((n: any) => String(n)) : []
+    );
   } catch {
-    return new Set();
+    transferredIdsCache = new Set();
   }
+  return transferredIdsCache;
 }
 
 function markTransferredSticky(id: string | number | undefined | null) {
   if (id === undefined || id === null || id === '') return;
   try {
     const set = getTransferredIds();
-    set.add(String(id));
+    const key = String(id);
+    if (set.has(key)) return;
+    set.add(key);
     localStorage.setItem(TRANSFERRED_IDS_KEY, JSON.stringify(Array.from(set)));
   } catch {}
 }
@@ -1138,6 +1173,12 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   // Monotonic counter so a stale repeated-ids response can't overwrite newer data.
   const repeatedFetchSeq = useRef(0);
   const lastRepeatedFetchAtRef = useRef(0);
+  // De-duplicate concurrent requests and back off when the server is slow or
+  // unreachable, so a weak connection is never hammered with retries.
+  const repeatedFetchInFlightRef = useRef<Promise<void> | null>(null);
+  const repeatedFetchFailuresRef = useRef(0);
+  const repeatedFetchBlockedUntilRef = useRef(0);
+  const repeatedServerReceivedRef = useRef(false);
 
   // Stop applying responses after unmount.
   useEffect(() => () => {
@@ -1145,20 +1186,102 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   }, []);
 
   const fetchRepeatedIds = useCallback(async (force = false) => {
+    // Reuse the request already in flight instead of stacking duplicates.
+    if (repeatedFetchInFlightRef.current) return repeatedFetchInFlightRef.current;
     const now = Date.now();
+    if (now < repeatedFetchBlockedUntilRef.current) return;
     if (!force && now - lastRepeatedFetchAtRef.current < 5000) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     lastRepeatedFetchAtRef.current = now;
     const seq = ++repeatedFetchSeq.current;
+    const task = (async () => {
+      try {
+        const res = await api.listRepeatedChatIds();
+        if (seq !== repeatedFetchSeq.current) return; // stale response; a newer fetch is done
+        repeatedFetchFailuresRef.current = 0;
+        repeatedServerReceivedRef.current = true;
+        setServerRepeatedIds(new Set(res.repeatedChatIds));
+        setServerCollisionMap(new Map(Object.entries(res.collisionMap)));
+        setServerRepeatedCount(typeof res.repeatedCount === 'number' ? res.repeatedCount : 0);
+      } catch (err) {
+        if (seq !== repeatedFetchSeq.current) return;
+        const failures = ++repeatedFetchFailuresRef.current;
+        // 4s, 8s, 16s, 32s, 60s cap.
+        repeatedFetchBlockedUntilRef.current =
+          Date.now() + Math.min(60000, 4000 * 2 ** (failures - 1));
+        console.warn('[Inbox] Could not load repeated-ids from server:', err);
+      } finally {
+        repeatedFetchInFlightRef.current = null;
+      }
+    })();
+    repeatedFetchInFlightRef.current = task;
+    return task;
+  }, []);
+
+  // Local-first repeated-lead detection: works offline before the server answers.
+  // Flush queued offline mutations when connectivity returns.
+  const flushSyncQueue = useCallback(async () => {
     try {
-      const res = await api.listRepeatedChatIds();
-      if (seq !== repeatedFetchSeq.current) return; // stale response; a newer fetch is in flight or done
-      setServerRepeatedIds(new Set(res.repeatedChatIds));
-      setServerCollisionMap(new Map(Object.entries(res.collisionMap)));
-      setServerRepeatedCount(typeof res.repeatedCount === 'number' ? res.repeatedCount : 0);
-    } catch (err) {
-      if (seq !== repeatedFetchSeq.current) return;
-      console.warn('[Inbox] Could not load repeated-ids from server:', err);
+      const items = await syncQueueList(50);
+      if (!items.length) return;
+      const doneIds: number[] = [];
+      for (const item of items) {
+        try {
+          const payload = JSON.parse(item.payload || '{}');
+          if (item.entityType === 'transfer') {
+            await api.markChatTransferred(item.entityKey, payload.isTransferred !== false);
+          } else if (item.entityType === 'read') {
+            await api.markChatRead(item.entityKey);
+          } else if (item.entityType === 'archive') {
+            await api.toggleArchiveChat(item.entityKey, !!payload.isArchived);
+          } else if (item.entityType === 'block') {
+            await api.toggleBlockChat(item.entityKey, !!payload.isBlocked);
+          } else {
+            // Unknown type: drop to avoid infinite retries.
+            doneIds.push(item.id);
+            continue;
+          }
+          doneIds.push(item.id);
+        } catch (err: any) {
+          const backoff = Math.min(60000, 2000 * 2 ** Math.min(item.attempts, 5));
+          await syncQueueMarkFailed(item.id, String(err?.message || err), Date.now() + backoff).catch(() => {});
+        }
+      }
+      await syncQueueMarkDone(doneIds).catch(() => {});
+      // Mark corresponding transfer rows synced.
+      try {
+        const dirtyTransfers = await cacheTransferListDirty();
+        for (const t of dirtyTransfers) {
+          await cacheTransferMarkSynced(t.chatKey, true).catch(() => {});
+        }
+      } catch {}
+    } catch {}
+  }, []);
+
+  const applyLocalRepeated = useCallback((chats: any[]) => {
+    if (repeatedServerReceivedRef.current) return;
+    const groups = new Map<string, any[]>();
+    for (const c of chats || []) {
+      const key = String(c?.contactId?.phoneNumber || c?.contactId?.telegramUserId || '').trim();
+      if (!key) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(c);
     }
+    const repeatedIds = new Set<string>();
+    for (const [, list] of groups) {
+      const accounts = new Set(list.map((c: any) => String(c?.telegramAccountId?._id || c?.telegramAccountId || '')));
+      if (list.length > 1 && accounts.size > 1) {
+        for (const c of list) {
+          const id = String(c?._id || c?.externalChatId || '');
+          if (id) repeatedIds.add(id);
+        }
+        const leadKey = String(list[0]?.contactId?.phoneNumber || list[0]?.contactId?.telegramUserId || '');
+        const chatKeys = list.map((c: any) => chatCacheKey(c));
+        cacheRepeatedSet(leadKey, chatKeys, list.length, {}, true, 'local').catch(() => {});
+      }
+    }
+    setServerRepeatedIds(repeatedIds);
+    setServerRepeatedCount(repeatedIds.size);
   }, []);
 
   // Debounce search queries
@@ -1237,7 +1360,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     if (unlinkingId) return;
     setUnlinkingId(id);
     try {
-      // Drop the local MTProto session too ΓÇö the account is revoked, so its
+      // Drop the local MTProto session too — the account is revoked, so its
       // keychain entry should not linger (the session is only usable on this
       // device anyway).
       await destroyTelegramClient(id);
@@ -1266,6 +1389,11 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     );
     if (nextArchived && chat) countArchived(chat);
     try {
+      if (chat) {
+        const key = chatCacheKey(chat);
+        cacheChatsMarkDirty(key, true).catch(() => {});
+      }
+      syncQueueEnqueue('archive', chatId, 'patch', { isArchived: nextArchived }).catch(() => {});
       await api.toggleArchiveChat(chatId, nextArchived);
       // Re-fetch repeated IDs from server since archiving changes collision status
       fetchRepeatedIds();
@@ -1289,6 +1417,15 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     // Historical scans mark chats but must not inflate today's counter.
     if (chatObj && options?.count !== false) countTransferred(chatObj);
     markTransferredSticky(targetId);
+    // Durable offline copy + queued sync.
+    try {
+      const key = chatObj ? chatCacheKey(chatObj) : null;
+      if (key) {
+        cacheTransferSet(key, true, chatObj?.transferLink || null, null, false).catch(() => {});
+        cacheChatsMarkDirty(key, true).catch(() => {});
+      }
+      syncQueueEnqueue('transfer', String(targetId), 'patch', { isTransferred: true }).catch(() => {});
+    } catch {}
     setChats((prev) =>
       prev.map((c) =>
         c._id === targetId || c.externalChatId === targetId
@@ -1306,7 +1443,12 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     }
     transferScanAbortRef.current = false;
     const candidates = chatsRef.current.filter(
-      (c) => !c.isArchived && !c.isTransferred && !containsTmeLink(c.lastMessagePreview)
+      (c) =>
+        !c.isArchived &&
+        !c.isTransferred &&
+        !containsTmeLink(c.lastMessagePreview) &&
+        !isEverTransferred(c._id) &&
+        !isEverTransferred(c.externalChatId)
     );
     if (candidates.length === 0) {
       notify('All active chats are already checked.', 'success');
@@ -1387,65 +1529,90 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     try {
       const accounts = telegramAccounts.length > 0 ? telegramAccounts : await fetchAccounts();
 
-      const liveChatsPromises = accounts.map(async (acc) => {
-        try {
-          const accClient = await getLiveClient(acc._id);
-          if (accClient && accClient.connected) {
-            const dialogs = await fetchLiveTelegramChats(accClient, acc._id, 100);
-            return {
-              connected: true,
-              chats: dialogs.map((d) => ({
-                ...d,
-                telegramAccountId: acc._id,
-                telegramAccount: acc,
-              })),
-            };
+      // Publish whatever we have as each source lands instead of waiting for
+      // the slowest one. On a weak connection the list still fills in
+      // progressively while the server request is in flight.
+      const accumulatedLive: any[] = [];
+      let dbChats: any[] = [];
+      let published = false;
+
+      const publish = () => {
+        const merged = mergePendingNewChats(
+          mergeLiveAndDbChats(accumulatedLive, dbChats)
+        );
+        // Never blank a good list because one source returned empty.
+        if (merged.length === 0 && chatsRef.current.length > 0) return;
+        // Mark everything already in the inbox as known before live events fire.
+        seedKnownClients(merged);
+        applyLocalRepeated(merged);
+        const pendingKeys = new Set(pendingNewChats.current.keys());
+        setChats((prev) =>
+          mergeChatLists(prev, merged, selectedChatIdRef.current, pendingKeys)
+        );
+        setSelectedChatId((curr) => {
+          if (
+            curr &&
+            (merged.some((c) => c._id === curr || c.externalChatId === curr) ||
+              chatsRef.current.some((c) => c._id === curr || c.externalChatId === curr))
+          ) {
+            return curr;
           }
-        } catch (err) {
-          console.warn(`[Inbox] Live fetch note for account ${acc._id}:`, err);
+          if (isNarrowViewport()) return null;
+          const best = merged[0] || chatsRef.current[0];
+          return best ? best._id || best.externalChatId : null;
+        });
+        if (merged.length > 0) {
+          published = true;
+          setLoadingChats(false);
+          setLastSyncedAt(Date.now());
         }
-        return { connected: false, chats: [] as any[] };
-      });
+      };
 
-      const [liveResults, dbRes] = await Promise.all([
-        Promise.all(liveChatsPromises),
-        api
-          .listChats({ scope, q: debouncedQuery || undefined, includeArchived: true })
-          .then((res) => {
-            setServerReachable(true);
-            return res;
-          })
-          .catch(() => {
-            setServerReachable(false);
-            return { chats: [] };
-          }),
-      ]);
+      const dbPromise = api
+        .listChats({ scope, q: debouncedQuery || undefined, includeArchived: true })
+        .then((res) => {
+          setServerReachable(true);
+          dbChats = res.chats || [];
+          publish();
+          return dbChats;
+        })
+        .catch(() => {
+          setServerReachable(false);
+          return [] as any[];
+        });
 
-      setConnectedAccounts(liveResults.filter((r) => r.connected).length);
-      const fetchedChats = mergePendingNewChats(
-        mergeLiveAndDbChats(
-          liveResults.flatMap((r) => r.chats),
-          dbRes.chats || []
-        )
+      const liveFlags = await Promise.all(
+        accounts.map(async (acc) => {
+          try {
+            const accClient = await getLiveClient(acc._id);
+            if (accClient && accClient.connected) {
+              const dialogs = await fetchLiveTelegramChats(
+                accClient,
+                acc._id,
+                TELEGRAM_DIALOG_LIMIT
+              );
+              accumulatedLive.push(
+                ...dialogs.map((d) => ({
+                  ...d,
+                  telegramAccountId: acc._id,
+                  telegramAccount: acc,
+                }))
+              );
+              publish();
+              return true;
+            }
+          } catch (err) {
+            console.warn(`[Inbox] Live fetch note for account ${acc._id}:`, err);
+          }
+          return false;
+        })
       );
-      // Mark everything already in the inbox as known before live events fire.
-      seedKnownClients(fetchedChats);
-      // Avoid wiping a good list on a transient empty/failed fetch.
-      if (fetchedChats.length === 0 && chatsRef.current.length > 0) {
-        fetchRepeatedIds();
-        return;
-      }
-      const pendingKeys = new Set(pendingNewChats.current.keys());
-      setChats((prev) => mergeChatLists(prev, fetchedChats, selectedChatIdRef.current, pendingKeys));
-      setSelectedChatId((curr) => {
-        if (curr && (fetchedChats.some((c) => c._id === curr || c.externalChatId === curr) || chatsRef.current.some((c) => c._id === curr || c.externalChatId === curr))) return curr;
-        if (isNarrowViewport()) return null;
-        const best = fetchedChats[0] || chatsRef.current[0];
-        return best ? best._id || best.externalChatId : null;
-      });
+      await dbPromise;
+
+      setConnectedAccounts(liveFlags.filter(Boolean).length);
+      if (!published && chatsRef.current.length === 0) setLoadingChats(false);
       // Refresh server-authoritative repeated-IDs after chats load
       fetchRepeatedIds();
-      setLastSyncedAt(Date.now());
     } catch (err) {
       console.warn('[Inbox] Error loading chats:', err);
     } finally {
@@ -1488,6 +1655,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadChats(false);
       fetchRepeatedIds();
+      flushSyncQueue();
     };
     window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', refresh);
@@ -1495,7 +1663,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [loadChats, fetchRepeatedIds]);
+  }, [loadChats, fetchRepeatedIds, flushSyncQueue]);
 
   // Initial mount: load accounts, connect every account's local client, bulk-sync
   // dialog metadata to the DB, and subscribe to live updates per account.
@@ -1510,6 +1678,9 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     // Poll every 30 s so the badge stays current across all agents in the org
     pollTimer = setInterval(() => {
       if (isCancelled) return;
+      // Don't burn bandwidth while the app is minimised/hidden or offline.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       fetchRepeatedIds();
       // Owner view is pull-based: the server is served via Vercel, which has
       // no long-lived connections, so refresh the org-wide chat list on a
@@ -1549,6 +1720,24 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       if (isCancelled) return;
       if (cachedChats.length > 0) {
         seedKnownClients(cachedChats);
+        applyLocalRepeated(cachedChats);
+        // Hydrate durable transfer flags from SQL into the fast in-memory set.
+        cacheTransferList()
+          .then((rows) => {
+            const set = getTransferredIds();
+            let changed = false;
+            for (const r of rows || []) {
+              if (r.isTransferred && !set.has(r.chatKey)) {
+                set.add(r.chatKey);
+                changed = true;
+              }
+            }
+            if (changed) {
+              transferredIdsCache = set;
+              try { localStorage.setItem(TRANSFERRED_IDS_KEY, JSON.stringify(Array.from(set))); } catch {}
+            }
+          })
+          .catch(() => {});
         setChats((prev) => (prev.length > 0 ? prev : mergePendingNewChats(cachedChats)));
         setSelectedChatId((curr) => {
           if (curr) return curr;
@@ -1621,7 +1810,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
             if (cl && cl.connected) {
               statuses.set(accountId, 'live');
               publishStatus();
-              dialogs = await fetchLiveTelegramChats(cl, acc._id, 100);
+              dialogs = await fetchLiveTelegramChats(cl, acc._id, TELEGRAM_DIALOG_LIMIT);
               const accountChats = dialogs.map((d) => ({
                 ...d,
                 telegramAccountId: acc._id,
@@ -1716,7 +1905,15 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                       isEverTransferred(current.externalChatId)
                   );
                   if (isTrans && !current.isTransferred && current._id) {
+                    if (!isEverTransferred(current._id) && !isEverTransferred(current.externalChatId)) {
+                      countTransferred(current);
+                    }
                     markTransferredSticky(current._id);
+                    try {
+                      cacheTransferSet(chatCacheKey(current), true, (current as any)?.transferLink || null, null, false).catch(() => {});
+                      cacheChatsMarkDirty(chatCacheKey(current), true).catch(() => {});
+                      syncQueueEnqueue('transfer', String(current._id), 'patch', { isTransferred: true }).catch(() => {});
+                    } catch {}
                     api.markChatTransferred(current._id, true).catch(() => {});
                   }
                   const updated = {
@@ -1858,13 +2055,13 @@ export default function Inbox({ role, onAddTelegram }: Props) {
           dialogs.map((d) => ({ ...d, telegramAccountId: acc._id, telegramAccount: acc }))
         );
 
-        // ΓöÇΓöÇ BULK STARTUP SYNC ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+        // ── BULK STARTUP SYNC ─────────────────────────────────────────────────────
         // Push all live dialog metadata (contact info + archive flag, NO messages)
         // to the server DB in one batched request per account.
         // This ensures every contact exists in MongoDB so the server's
         // /chats/repeated-ids can correctly detect cross-account collisions
         // even on a fresh install or for agents who've never opened a chat.
-        // Runs in the background ΓÇö does NOT block the UI from rendering.
+        // Runs in the background — does NOT block the UI from rendering.
         (async () => {
           const totalChats = liveResults.reduce((n, r) => n + (r.dialogs?.length || 0), 0);
           if (totalChats > 0) setSyncProgress({ done: 0, total: totalChats });
@@ -1892,22 +2089,39 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 lastMessagePreview: d.lastMessagePreview,
                 messages: [], // contact+chat upsert only; no message payload needed
               }));
-              await api.syncBatchMessages({ telegramAccountId: acc._id, items });
-              if (!isCancelled) {
-                setSyncProgress((p) => (p ? { done: p.done + items.length, total: p.total } : null));
+              // Send in small chunks so each request stays short on a weak
+              // connection, and progress advances as each chunk lands.
+              const CHUNK = 40;
+              for (let offset = 0; offset < items.length; offset += CHUNK) {
+                if (isCancelled) return;
+                const chunk = items.slice(offset, offset + CHUNK);
+                try {
+                  await api.syncBatchMessages({ telegramAccountId: acc._id, items: chunk });
+                  if (!isCancelled) {
+                    setSyncProgress((p) =>
+                      p ? { done: p.done + chunk.length, total: p.total } : null
+                    );
+                  }
+                } catch (chunkErr: any) {
+                  console.warn(
+                    `[Inbox] Bulk sync chunk note for ${acc.phoneMasked || acc._id}:`,
+                    chunkErr.message
+                  );
+                }
               }
             } catch (syncErr: any) {
               console.warn(`[Inbox] Bulk sync note for ${acc.phoneMasked || acc._id}:`, syncErr.message);
             }
           }
-          // After all accounts are synced, re-fetch repeated IDs — now they are accurate
+          // After all accounts are synced, re-fetch repeated IDs — now they are
+          // accurate. Force it so the 5s throttle can't keep a stale set.
           if (!isCancelled) {
             setSyncProgress(null);
             setLastSyncedAt(Date.now());
-            fetchRepeatedIds();
+            fetchRepeatedIds(true);
           }
         })();
-        // ΓöÇΓöÇ END BULK STARTUP SYNC ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+        // ── END BULK STARTUP SYNC ─────────────────────────────────────────────────
 
         const finalDbChats = await dbPromise;
         if (isCancelled) return;
@@ -1947,55 +2161,90 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   const repeatedChatIds = serverRepeatedIds;
   const collisionMap = serverCollisionMap;
 
-  const isRepeatedChatInView = (c: any) => {
+  // ── One source of truth for scoping, filtering and counts ──────────────
+  // The tab badges, the header counters and the actual rows all run through
+  // these same predicates, so a badge can never disagree with the list it
+  // opens. Every predicate is archived-aware and respects the account tab.
+  const matchesAccountScope = useCallback((c: any) => {
+    if (!selectedAccountId) return true;
+    const cAccId = String(c.telegramAccountId?._id || c.telegramAccountId || '');
+    return !cAccId || cAccId === String(selectedAccountId);
+  }, [selectedAccountId]);
+
+  const isRepeatedChat = useCallback((c: any) => {
     if (c.isArchived) return false;
-    if (selectedAccountId) {
-      const cAccId = String(c.telegramAccountId?._id || c.telegramAccountId || '');
-      if (cAccId && cAccId !== String(selectedAccountId)) return false;
-    }
     return (
       repeatedChatIds.has(String(c._id || '')) ||
       repeatedChatIds.has(String(c.externalChatId || ''))
     );
-  };
+  }, [repeatedChatIds]);
 
-  // Exact count of chats that appear in the "Repeated" tab/list.
-  const repeatedClientCount = useMemo(() => chats.filter(isRepeatedChatInView).length, [chats, repeatedChatIds, selectedAccountId]);
+  // Reads the sticky (ever-transferred) set too, so a chat marked transferred
+  // earlier still counts even if the server flag never came back.
+  const isTransferredChat = useCallback((c: any) => {
+    if (c.isArchived) return false;
+    return Boolean(
+      c.isTransferred ||
+        containsTmeLink(c.lastMessagePreview) ||
+        isEverTransferred(c._id) ||
+        isEverTransferred(c.externalChatId)
+    );
+  }, [chats]);
 
-  // Filter & Search ΓÇö purely local; server always returns all chats (includeArchived=true)
+  const isUnreadChat = useCallback(
+    (c: any) => !c.isArchived && Number(c.unreadCount || 0) > 0,
+    []
+  );
+  const isBlockedChat = useCallback(
+    (c: any) => !c.isArchived && Boolean(c.isBlocked || c.contactId?.isBlocked),
+    []
+  );
+
+  // Counts for the current account scope. `chatCounts.repeated` is exactly the
+  // number of rows the Repeated tab shows, and likewise for every other tab.
+  const chatCounts = useMemo(() => {
+    const scoped = chats.filter(matchesAccountScope);
+    const active = scoped.filter((c) => !c.isArchived);
+    const myAccIds = new Set(telegramAccounts.map((a: any) => String(a._id)));
+    return {
+      all: active.length,
+      unread: active.filter(isUnreadChat).length,
+      mine: active.filter((c) =>
+        myAccIds.has(String(c.telegramAccountId?._id || c.telegramAccountId || ''))
+      ).length,
+      repeated: active.filter(isRepeatedChat).length,
+      transferred: active.filter(isTransferredChat).length,
+      blocked: active.filter(isBlockedChat).length,
+      archived: scoped.filter((c) => Boolean(c.isArchived)).length,
+    };
+  }, [
+    chats,
+    matchesAccountScope,
+    telegramAccounts,
+    isUnreadChat,
+    isRepeatedChat,
+    isTransferredChat,
+    isBlockedChat,
+  ]);
+
+  const repeatedClientCount = chatCounts.repeated;
+  const unreadCount = chatCounts.unread;
+
+  // Filter & Search — purely local; server always returns all chats (includeArchived=true)
   const filteredChats = useMemo(() => {
     const myAccIds = filter === 'mine' ? new Set(telegramAccounts.map((a: any) => String(a._id))) : null;
     const q = debouncedQuery.trim().toLowerCase();
     return chats.filter((c) => {
-      // If an account is selected in the multi-account tab bar, only show chats for that account
-      if (selectedAccountId) {
-        const cAccId = String(c.telegramAccountId?._id || c.telegramAccountId || '');
-        if (cAccId && cAccId !== String(selectedAccountId)) {
-          return false;
-        }
-      }
+      if (!matchesAccountScope(c)) return false;
 
       // Archived visibility: only show archived in archived filter; hide everywhere else
       if (filter === 'archived' && !c.isArchived) return false;
       if (filter !== 'archived' && c.isArchived) return false;
 
-      if (filter === 'unread' && !(c.unreadCount > 0)) return false;
-      if (filter === 'blocked' && !(c.isBlocked || c.contactId?.isBlocked)) return false;
-
-      // Repeated: check server-authoritative set (keyed by both _id and externalChatId)
-      if (filter === 'repeated') {
-        const isRep =
-          repeatedChatIds.has(String(c._id || '')) ||
-          repeatedChatIds.has(String(c.externalChatId || ''));
-        if (!isRep || c.isArchived) return false;
-      }
-
-      // Transferred: chats containing a t.me/ link
-      if (filter === 'transferred') {
-        const sticky =
-          isEverTransferred(c._id) || isEverTransferred(c.externalChatId);
-        if (!c.isTransferred && !containsTmeLink(c.lastMessagePreview) && !sticky) return false;
-      }
+      if (filter === 'unread' && !isUnreadChat(c)) return false;
+      if (filter === 'blocked' && !isBlockedChat(c)) return false;
+      if (filter === 'repeated' && !isRepeatedChat(c)) return false;
+      if (filter === 'transferred' && !isTransferredChat(c)) return false;
 
       // Mine: show only chats belonging to my telegram accounts
       if (filter === 'mine' && myAccIds) {
@@ -2022,13 +2271,18 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       }
       return true;
     });
-  }, [chats, selectedAccountId, filter, repeatedChatIds, telegramAccounts, debouncedQuery, ftsChatIds]);
-
-  const unreadCount = useMemo(() => chats.filter((c) => c.unreadCount > 0 && !c.isArchived).length, [chats]);
-  const transferredCount = useMemo(
-    () => chats.filter((c) => !c.isArchived && (c.isTransferred || containsTmeLink(c.lastMessagePreview))).length,
-    [chats]
-  );
+  }, [
+    chats,
+    matchesAccountScope,
+    filter,
+    isUnreadChat,
+    isBlockedChat,
+    isRepeatedChat,
+    isTransferredChat,
+    telegramAccounts,
+    debouncedQuery,
+    ftsChatIds,
+  ]);
 
   // Only mount chat rows near the viewport. 68px matches .chat-item's row height.
   const {
@@ -2057,7 +2311,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       const run = () => {
         chatCacheSigRef.current = sig;
         writeCachedChats(chats);
-        cacheChatsToDb(chats).catch(() => {});
+        cacheChatsUpsert(chats).catch(() => {});
       };
       if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
         idleHandle = (window as any).requestIdleCallback(run, { timeout: 2500 });
@@ -2225,8 +2479,6 @@ export default function Inbox({ role, onAddTelegram }: Props) {
           : loadingChats
             ? 'Loading saved conversations…'
             : 'Connecting to Telegram…';
-
-  const showConnBanner = connKind !== 'live' || syncProgress !== null;
 
   return (
     <div className={`inbox-container ${selectedChatId ? 'has-active-chat' : ''} ${dailyStatsOpen ? 'has-daily-stats' : ''}`}>
@@ -2486,51 +2738,27 @@ export default function Inbox({ role, onAddTelegram }: Props) {
         </div>
       )}
       <aside className="chat-list-panel">
-        {showConnBanner && (
-          <div
-            className={`conn-banner is-${connKind}${syncProgress ? ' is-syncing' : ''}`}
-            role="status"
-            aria-live="polite"
-          >
+        {/* Always-visible health dots: green = connected, yellow = checking,
+            red = offline. No banner, no labels. */}
+        <div className='conn-status-strip' role='status' aria-live='polite'>
             <span
-              className={`conn-banner-dot ${
-                connKind === 'live' ? 'live' : connKind === 'offline' ? 'offline' : 'waiting'
-              }`}
-            />
-            <div className="conn-banner-copy">
-              <strong>
-                {syncProgress
-                  ? 'Saving contacts in background…'
-                  : connKind === 'partial'
-                    ? 'Some accounts are offline'
-                    : connKind === 'server'
-                      ? 'Server unreachable'
-                      : connKind === 'offline'
-                        ? onlineNow
-                          ? 'Telegram offline'
-                          : 'Waiting for network'
-                        : loadingChats
-                          ? 'Starting…'
-                          : 'Connecting to Telegram…'}
-              </strong>
-              <span>
-                {syncProgress
-                  ? `You can keep chatting — ${syncProgress.done}/${syncProgress.total} saved`
-                  : connDetail}
-              </span>
-            </div>
+              className={'conn-status-pill ' + (totalAccounts === 0 ? 'neutral' : connectedAccounts >= totalAccounts ? 'green' : connectedAccounts > 0 ? 'yellow' : 'red')}
+              title={`Telegram: ${connectedAccounts}/${totalAccounts} connected`}
+            >
+              <span className='conn-status-dot' />
+            </span>
+            <span
+              className={`conn-status-pill ${serverReachable === null ? 'yellow' : serverReachable ? 'green' : 'red'}`}
+              title={serverReachable === null ? 'Server: checking...' : serverReachable ? 'Server: connected' : 'Server: unreachable'}
+            >
+              <span className='conn-status-dot' />
+            </span>
             {connKind !== 'live' && (
-              <button
-                type="button"
-                className="conn-banner-retry"
-                onClick={retryConnection}
-                disabled={retryingConnection}
-              >
-                {retryingConnection ? <span className="inline-btn-spinner dark" /> : 'Retry'}
+              <button type='button' className='conn-strip-retry' onClick={retryConnection} disabled={retryingConnection} title='Retry'>
+                {retryingConnection ? <span className='inline-btn-spinner dark' /> : <RefreshIcon size={14} />}
               </button>
             )}
-          </div>
-        )}
+        </div>
         <div className="chat-list-header">
           <div className="list-title-row">
             <button
@@ -2550,7 +2778,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
               aria-label="Refresh conversations"
               disabled={loadingChats}
             >
-              Γå╗
+              <RefreshIcon size={16} />
             </button>
             <span className="list-count">
               {filteredChats.length} {filteredChats.length === 1 ? 'chat' : 'chats'}
@@ -2560,23 +2788,6 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 Updated {formatAgo(lastSyncedAt)}
               </span>
             )}
-            <div
-              className={`live-status-pill ${
-                connKind === 'live' ? '' : connKind === 'offline' ? 'offline' : 'waiting'
-              }`}
-              title={connDetail}
-            >
-              <span
-                className={
-                  connKind === 'live'
-                    ? 'live-pulse-dot'
-                    : connKind === 'offline'
-                      ? 'offline-dot'
-                      : 'waiting-dot'
-                }
-              />
-              <span>{connLabel}</span>
-            </div>
           </div>
 
           <div className="tg-search-row">
@@ -2604,7 +2815,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
             <div
               className={`repeated-top-counter-bar ${filter === 'repeated' ? 'is-active-filter' : ''}`}
               onClick={() => setFilter(filter === 'repeated' ? 'all' : 'repeated')}
-              title={filter === 'repeated' ? 'Click to show all chats' : 'Click to view all repeated clients'}
+              title={filter === 'repeated' ? 'Click to show all chats' : 'Click to view all repeated chats'}
             >
               <div className="repeated-counter-left">
                 <RepeatIcon size={14} className="repeated-counter-icon" />
@@ -2643,35 +2854,34 @@ export default function Inbox({ role, onAddTelegram }: Props) {
           )}
 
           <div className="filter-tabs tg-filter-tabs">
-            {(['all', 'unread', 'mine', 'repeated', 'transferred', 'blocked', 'archived'] as Filter[]).map((f) => (
-              <button
-                key={f}
-                className={filter === f ? 'active' : ''}
-                onClick={() => setFilter(f)}
-              >
-                {f === 'repeated' ? (
-                  <>
-                    Repeated
-                    {repeatedClientCount > 0 && (
-                      <span className="filter-pill-badge-count red">{repeatedClientCount}</span>
-                    )}
-                  </>
-                ) : f === 'transferred' ? (
-                  <>
-                    Transferred
-                    {transferredCount > 0 && (
-                      <span className="filter-pill-badge-count">{transferredCount}</span>
-                    )}
-                  </>
-                ) : f === 'blocked' ? (
-                  'Blocked'
-                ) : f === 'archived' ? (
-                  'Archived'
-                ) : (
-                  f[0].toUpperCase() + f.slice(1)
-                )}
-              </button>
-            ))}
+            {([
+              { key: 'all', label: 'All' },
+              { key: 'unread', label: 'Unread' },
+              { key: 'mine', label: 'Mine' },
+              { key: 'repeated', label: 'Repeated' },
+              { key: 'transferred', label: 'Transferred' },
+              { key: 'blocked', label: 'Blocked' },
+              { key: 'archived', label: 'Archived' },
+            ] as Array<{ key: Filter; label: string }>).map(({ key, label }) => {
+              // Same numbers the tab will show — see chatCounts above.
+              const count = chatCounts[key];
+              return (
+                <button
+                  key={key}
+                  className={filter === key ? 'active' : ''}
+                  onClick={() => setFilter(key)}
+                >
+                  {label}
+                  {count > 0 && (
+                    <span
+                      className={`filter-pill-badge-count${key === 'repeated' ? ' red' : ''}`}
+                    >
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
           {filter === 'transferred' && (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 8 }}>
@@ -2694,7 +2904,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
         {syncProgress && syncProgress.total > 0 && (
           <div className="sync-progress-bar" role="status" aria-live="polite">
             <span className="sync-progress-text">
-              Re-syncing with TelegramΓÇª {syncProgress.done}/{syncProgress.total} chats
+              Re-syncing with Telegram… {syncProgress.done}/{syncProgress.total} chats
             </span>
             <div className="sync-progress-track">
               <div
@@ -2706,13 +2916,15 @@ export default function Inbox({ role, onAddTelegram }: Props) {
         )}
 
         <ul className="chat-items" ref={chatListRef}>
-          {loadingChats ? (
+          {loadingChats && chats.length === 0 ? (
+            // Only replace the list with skeletons on a truly cold start.
+            // A manual refresh keeps the existing rows visible.
             <ChatSkeletons count={8} />
           ) : filteredChats.length === 0 ? (
             <li className="no-chats-msg">
               <p>
                 {query.trim()
-                  ? `No conversations match ΓÇ£${query.trim()}ΓÇ¥.`
+                  ? `No conversations match “${query.trim()}”.`
                   : filter === 'all'
                     ? 'No conversations yet.'
                     : 'Nothing in this view.'}
@@ -2779,14 +2991,16 @@ export default function Inbox({ role, onAddTelegram }: Props) {
             }}
             toggleNotes={() => setShowNotes(!showNotes)}
             onToggleArchive={() => handleToggleArchive(selectedChat._id, Boolean(selectedChat.isArchived))}
-            onChatTransferred={() => markChatAsTransferred(selectedChat)}
+            onChatTransferred={(options) => markChatAsTransferred(selectedChat, options)}
             onMessageSent={(preview, direction, at) => {
+              // The optimistic row update (plus the live outgoing update) is
+              // enough; a full dialog refresh after every send was hammering
+              // slow connections. Let the normal refresh cadence reconcile.
               if (preview) {
                 setChats((prev) => prev.map((c) => (c._id === selectedChat._id || c.externalChatId === selectedChat.externalChatId)
                   ? { ...c, lastMessagePreview: preview, lastMessageDirection: direction || c.lastMessageDirection, lastMessageAt: at || c.lastMessageAt }
                   : c));
               }
-              loadChats(false, true);
             }}
             notify={notify}
             onBack={() => setSelectedChatId(null)}
@@ -2813,7 +3027,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
 
               <div className="thread-empty-hints">
                 <div className="thread-empty-hint-chip">
-                  <strong>{chats.filter((c) => !c.isArchived).length}</strong>
+                  <strong>{chatCounts.all}</strong>
                   <span>conversations</span>
                 </div>
                 <div className="thread-empty-hint-chip">
@@ -2822,7 +3036,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 </div>
                 <div className="thread-empty-hint-chip">
                   <strong>{repeatedClientCount}</strong>
-                  <span>repeated clients</span>
+                  <span>repeated chats</span>
                 </div>
               </div>
             </div>
@@ -2880,7 +3094,9 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                   {newTemplateFiles.map((f, i) => (
                     <div key={`${f.name}-${i}`} className="template-media-chip">
                       <span>{f.name}</span>
-                      <button type="button" onClick={() => setNewTemplateFiles((prev) => prev.filter((_, idx) => idx !== i))}>×</button>
+                      <button type="button" aria-label="Remove image" onClick={() => setNewTemplateFiles((prev) => prev.filter((_, idx) => idx !== i))}>
+                        <CloseIcon size={12} />
+                      </button>
                     </div>
                   ))}
                   <div className="template-media-hint">Images will be uploaded to Telegram Saved Messages and stored for one-click send.</div>
@@ -2911,7 +3127,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 title="Refresh counters"
                 aria-label="Refresh counters"
               >
-                ↻
+                <RefreshIcon size={15} />
               </button>
               <button
                 type="button"
@@ -2920,7 +3136,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 title="Reset today's counters"
                 aria-label="Reset today's counters"
               >
-                ⟲
+                <ResetIcon size={15} />
               </button>
             </div>
           </div>
@@ -3003,7 +3219,7 @@ function ChatThread({
   onDeleteAllTemplates: () => Promise<void> | void;
   toggleNotes: () => void;
   onToggleArchive: () => void | Promise<void>;
-  onChatTransferred: () => void;
+  onChatTransferred: (options?: { count?: boolean }) => void;
   onMessageSent: (preview?: string, direction?: 'in' | 'out', at?: string) => void;
   notify: (message: string, kind?: 'error' | 'success') => void;
   onBack: () => void;
@@ -3411,7 +3627,8 @@ function ChatThread({
           setMessages(msgs);
         }
         if (!chat.isArchived && !chat.isTransferred && !isEverTransferred(chat._id) && !isEverTransferred(chat.externalChatId) && msgs.some((m) => containsTmeLink(m.text))) {
-          onChatTransferred();
+          // Historical detection: flag the chat, but never inflate today's counter.
+          onChatTransferred({ count: false });
         }
         if (msgs.length > 0) {
           threadMessageCache.set(cacheKey, {
@@ -3486,7 +3703,8 @@ function ChatThread({
             return [...newUnique, ...prev];
           });
           if (!chat.isArchived && !chat.isTransferred && !isEverTransferred(chat._id) && !isEverTransferred(chat.externalChatId) && olderMessages.some((m) => containsTmeLink(m.text))) {
-            onChatTransferred();
+            // Older pages are historical; mark only, never count as today's.
+            onChatTransferred({ count: false });
           }
           setHasMore(res.hasMore);
           if (res.oldestId) setOldestId(res.oldestId);
@@ -3572,7 +3790,8 @@ function ChatThread({
             return [...newUnique, ...prev];
           });
           if (!chat.isArchived && !chat.isTransferred && !isEverTransferred(chat._id) && !isEverTransferred(chat.externalChatId) && olderMessages.some((m) => containsTmeLink(m.text))) {
-            onChatTransferred();
+            // Older pages are historical; mark only, never count as today's.
+            onChatTransferred({ count: false });
           }
           currentOldestId = res.oldestId;
           keepGoing = res.hasMore;
@@ -3989,6 +4208,9 @@ function ChatThread({
               }
               setBlockPending(true);
               try {
+                const key = chatCacheKey(chat);
+                cacheChatsMarkDirty(key, true).catch(() => {});
+                syncQueueEnqueue('block', chat._id, 'patch', { isBlocked: !isBlocked }).catch(() => {});
                 await api.toggleBlockChat(chat._id, !isBlocked);
                 chat.isBlocked = !isBlocked;
                 notify(isBlocked ? 'Contact unblocked' : 'Contact blocked', 'success');
@@ -4057,7 +4279,7 @@ function ChatThread({
             <span className="repeated-bar-text">
               <strong>Repeated Lead:</strong> Also active in{' '}
               <span className="repeated-bar-targets">
-                {collisionTargets.join(' ΓÇó ')}
+                {collisionTargets.join(' • ')}
               </span>
             </span>
           </div>
@@ -4077,12 +4299,12 @@ function ChatThread({
                   className="media-preview-nav prev"
                   onClick={() => setPreviewMedia((p) => p && ({ ...p, index: (p.index - 1 + p.items.length) % p.items.length, url: p.items[(p.index - 1 + p.items.length) % p.items.length] }))}
                   aria-label="Previous image"
-                >‹</button>
+                ><ChevronLeftIcon size={22} /></button>
                 <button
                   className="media-preview-nav next"
                   onClick={() => setPreviewMedia((p) => p && ({ ...p, index: (p.index + 1) % p.items.length, url: p.items[(p.index + 1) % p.items.length] }))}
                   aria-label="Next image"
-                >›</button>
+                ><ChevronRightIcon size={22} /></button>
                 <div className="media-preview-count">{previewMedia.index + 1} / {previewMedia.items.length}</div>
               </>
             )}
@@ -4123,7 +4345,7 @@ function ChatThread({
             >
               {loadingMore ? (
                 <>
-                  <span className="inline-btn-spinner" /> Loading earlier messagesΓÇª
+                  <span className="inline-btn-spinner" /> Loading earlier messages…
                 </>
               ) : (
                 `Load earlier messages (${totalCount ? `${messages.length} of ${totalCount}` : `${messages.length} loaded`})`
@@ -4136,7 +4358,7 @@ function ChatThread({
               disabled={loadingMore || loadingAll}
               title="Load complete conversation history from the very beginning"
             >
-              {loadingAll ? 'Loading entire chatΓÇª' : 'Load entire chat'}
+              {loadingAll ? 'Loading entire chat…' : 'Load entire chat'}
             </button>
           </div>
         )}
@@ -4435,7 +4657,14 @@ function ChatThread({
                     >
                       <strong>{tpl.title}</strong>
                       <span>
-                        {Array.isArray(tpl.media) && tpl.media.length > 0 ? `📷 ${tpl.media.length} photo${tpl.media.length > 1 ? 's' : ''}${tpl.body ? ` · ${tpl.body.slice(0, 40)}` : ''}` : `${(tpl.body || '').slice(0, 50)}…`}
+                        {Array.isArray(tpl.media) && tpl.media.length > 0 ? (
+                          <>
+                            <PhotoIcon size={12} className="tpl-media-icon" />
+                            {`${tpl.media.length} photo${tpl.media.length > 1 ? 's' : ''}${tpl.body ? ` · ${tpl.body.slice(0, 40)}` : ''}`}
+                          </>
+                        ) : (
+                          `${(tpl.body || '').slice(0, 50)}…`
+                        )}
                       </span>
                     </button>
                     <button
@@ -4444,7 +4673,7 @@ function ChatThread({
                       title="Delete template"
                       onClick={(e) => { e.stopPropagation(); void onDeleteTemplate(tpl._id); }}
                     >
-                      ×
+                      <CloseIcon size={14} />
                     </button>
                   </div>
                 ))
@@ -4542,7 +4771,7 @@ function ChatThread({
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && handleSend()}
             aria-label="Type a message"
-            placeholder={role === 'owner' ? "Reply as Owner (stepped in)ΓÇª" : "Type a messageΓÇª"}
+            placeholder={role === 'owner' ? "Reply as Owner (stepped in)…" : "Type a message…"}
             disabled={sending}
           />
           <button
@@ -4556,7 +4785,7 @@ function ChatThread({
             ) : (
               <SendIcon size={15} />
             )}
-            {sending ? 'SendingΓÇª' : 'Send'}
+            {sending ? 'Sending…' : 'Send'}
           </button>
         </div>
       </div>

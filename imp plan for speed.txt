@@ -1,0 +1,518 @@
+REALTYDESK CRM
+OFFLINE-FIRST SQL CACHE + DELTA SYNC IMPLEMENTATION PLAN
+"IMP PLAN FOR SPEED"
+=========================================================
+
+Date: 2026-11-29
+Status: APPROVED - implementation started. Rust/SQLite schema + offline helpers,
+TS localDb wrappers, Inbox integration (SQL-first repeated/transfer/queue flush),
+server delta filters + indexes added. Full delta client wiring continues.
+File: imp plan for speed.txt
+
+Core idea (user request):
+- When there is NO connection: store EVERYTHING in SQL on the device.
+  That means cache, transfer state, repeated-lead detection, and the full
+  chat list all live in the local SQLite database, so the app keeps working
+  and stays fast while offline.
+- When there IS a connection: do NOT rewrite everything. Only UPDATE the
+  changes (delta sync). Live Telegram + server data are merged in as
+  incremental updates, not full replacements.
+
+This plan makes the local SQLite database the working store for the UI and
+turns the network into a background refinement/sync layer. It is the
+foundation for the speed and "never looks dead" goals in
+IMPLEMENTATION_PLAN.txt and SERVER_STORAGE_PLAN.txt.
+
+
+1. GOALS
+--------
+1. First paint from local SQL only: no network on the critical path.
+2. Full offline usability: chats, messages, transfer flags, repeated badges,
+   and search all work with no connection.
+3. When online, only changed rows are written/read (delta sync).
+4. No full chat-list replacement after every reconnect or live event.
+5. Mutations made offline (archive, block, transfer, notes, read state) are
+   queued locally and flushed when the connection returns.
+6. Main thread stays free: SQL writes are batched, debounced, and moved
+   off the hot path.
+7. Truthful connection state: "Live", "Syncing", "Offline (saved data)".
+
+
+2. SUCCESS METRICS (TARGETS)
+----------------------------
+- Cached chat list visible: under 250 ms after Inbox mounts (SQL only).
+- Cached thread visible: under 80 ms after chat click.
+- First live merge: under 2.5 s on a normal network.
+- Offline launch shows full last-known inbox: under 400 ms.
+- Reconnect recovery: under 5 s, with only changed rows synced.
+- No main-thread task over 50 ms during normal traffic.
+- Repeated-lead badge works offline from local SQL.
+- Transfer flags survive offline and sync later.
+- Zero full chat-list rewrites during steady-state live updates.
+
+
+3. CURRENT STATE (WHAT ALREADY EXISTS)
+--------------------------------------
+Already in place and reused by this plan:
+- Tauri SQLite cache (client/src-tauri/src/main.rs) with WAL mode.
+- Tables: chats, messages, kv. FTS5 search over chats + messages.
+- localDb.ts: cacheChats (replace), loadCachedChats, cacheMessages
+  (replaceAll true/false), loadCachedMessages, searchCachedChatIds.
+- mergeLiveAndDbChats() merges live Telegram dialogs with DB chats.
+- Optimistic/sticky transfer tracking in localStorage (rd_transferred_ids).
+- Server repeated-ids endpoint and client fetchRepeatedIds().
+- Connection listeners (online/visibility) already trigger refresh.
+
+Gaps this plan closes:
+- cacheChats is "replace all", not upsert/delta.
+- Transfer state and repeated state are not first-class SQL tables.
+- Repeated detection depends on the server round-trip.
+- Mutations are not queued for offline flush.
+- No monotonic versioning to decide "only update changes".
+- No SQL-backed chat list metadata (unread, lastMessageAt, dirty flags).
+
+
+4. NEW SQL SCHEMA (LOCAL SQLITE)
+--------------------------------
+Keep existing tables. Add columns/tables so SQL holds everything.
+
+4.1 chats table (extend)
+  ALTER/upgrade to include:
+    key TEXT PRIMARY KEY            -- accountId:chatId
+    account_id TEXT
+    external_chat_id TEXT
+    contact_id TEXT                  -- CRM contact id when known
+    telegram_user_id TEXT
+    phone TEXT
+    username TEXT
+    name TEXT
+    title TEXT
+    last_message_preview TEXT
+    last_message_at INTEGER          -- epoch ms
+    unread_count INTEGER DEFAULT 0
+    is_archived INTEGER DEFAULT 0
+    is_blocked INTEGER DEFAULT 0
+    is_transferred INTEGER DEFAULT 0
+    transfer_link TEXT
+    agent_id TEXT
+    duplicate_flag INTEGER DEFAULT 0
+    collision_ids TEXT               -- JSON array
+    is_repeated INTEGER DEFAULT 0
+    repeated_count INTEGER DEFAULT 0
+    source TEXT                      -- 'telegram' | 'server' | 'cache'
+    dirty INTEGER DEFAULT 0          -- local mutation pending sync
+    local_version INTEGER DEFAULT 0  -- increments on local change
+    server_version INTEGER           -- last known server version/updatedAt
+    updated_at INTEGER               -- row update time (sort key)
+    deleted INTEGER DEFAULT 0        -- tombstone for offline deletes
+    payload TEXT                     -- full light chat JSON (compat)
+
+  Indexes:
+    idx_chats_account_updated (account_id, updated_at DESC)
+    idx_chats_lastmsg (last_message_at DESC)
+    idx_chats_dirty (dirty)
+    idx_chats_repeated (is_repeated)
+
+4.2 messages table (extend)
+  Keep PK (chat_key, msg_id). Add:
+    account_id TEXT
+    chat_id TEXT
+    text TEXT
+    sent_at INTEGER
+    edited_at INTEGER
+    is_outgoing INTEGER
+    sender_type TEXT
+    media_ref TEXT
+    dirty INTEGER DEFAULT 0
+    local_version INTEGER
+    server_version INTEGER
+    deleted INTEGER DEFAULT 0
+    payload TEXT
+
+  Indexes:
+    idx_messages_chat_sent (chat_key, sent_at)
+    idx_messages_dirty (dirty)
+
+4.3 transfer_state table (new)
+  transfer_state (
+    chat_key TEXT PRIMARY KEY,
+    is_transferred INTEGER NOT NULL,
+    transfer_link TEXT,
+    marked_at INTEGER,
+    marked_by TEXT,                 -- agent/owner id
+    synced INTEGER DEFAULT 0,
+    updated_at INTEGER
+  )
+  Purpose: durable transfer tracking independent of chat rows; replaces
+  localStorage rd_transferred_ids as source of truth, with localStorage
+  kept only as a fast mirror.
+
+4.4 repeated_leads table (new)
+  repeated_leads (
+    lead_key TEXT PRIMARY KEY,      -- phone or telegramUserId
+    chat_keys TEXT,                 -- JSON array of chat keys
+    count INTEGER,
+    collision_map TEXT,             -- JSON
+    is_repeated INTEGER,
+    computed_at INTEGER,
+    source TEXT                     -- 'local' | 'server'
+  )
+  Purpose: repeated detection works offline from local chat rows; server
+  answer refines/overrides when available.
+
+4.5 sync_queue table (new)
+  sync_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT,               -- 'chat' | 'message' | 'transfer' | 'read' | 'note'
+    entity_key TEXT,
+    operation TEXT,                 -- 'upsert' | 'patch' | 'delete' | 'read'
+    payload TEXT,                   -- JSON
+    attempts INTEGER DEFAULT 0,
+    next_retry_at INTEGER,
+    created_at INTEGER,
+    last_error TEXT
+  )
+  Index: idx_sync_queue_retry (next_retry_at)
+
+4.6 meta table (use existing kv + extend keys)
+  Keys:
+    last_chats_sync_at
+    last_repeated_sync_at
+    last_full_sync_at
+    connection_state
+    account_registry_json
+    schema_version
+
+4.7 migration strategy
+  - Add schema_version in kv.
+  - On open, run migrations by version (ALTER TABLE add column if missing).
+  - Never drop data on migration; keep backward compat.
+  - If migration fails, log and continue with old schema (degraded).
+
+
+5. CONNECTION STATE MACHINE
+---------------------------
+Implement a single source of truth: connectionStore (in-memory + kv).
+
+States:
+  - online-live: Telegram + server reachable; normal operation.
+  - online-degraded: server reachable but one or more Telegram accounts down,
+    or Telegram reachable but server down.
+  - offline-cached: no network; SQL data only.
+
+Inputs:
+  - navigator.onLine
+  - lightweight probe to server (/health) with timeout 3 s
+  - Telegram client connected flags per account
+  - window online/offline events
+  - visibilitychange
+
+Rules:
+  - State changes are debounced (500 ms) to avoid flapping.
+  - UI banner reflects state within 1 s.
+  - When state becomes online-live, trigger flushSyncQueue() and
+    delta sync (not full refresh).
+  - When offline, disable send for chats without live Telegram, but keep
+    showing SQL data and queued actions.
+
+
+6. READ PATH (OFFLINE-FIRST)
+----------------------------
+Inbox mount:
+  1. Read SQL chats synchronously-ish (loadCachedChats) and setChats
+     immediately. No await gating Telegram or server.
+  2. Read SQL messages for the open thread (loadCachedMessages) and paint.
+  3. Read repeated_leads and transfer_state from SQL and apply badges.
+  4. In parallel (no await between):
+       a. Connect Telegram accounts from local keychain.
+       b. Fetch live dialogs per account as they connect.
+       c. Fetch server account list + chat list + repeated ids in background.
+  5. Merge live/server data into SQL via upsertDelta (not replace).
+  6. Update UI from SQL-backed state.
+
+Principle: SQL is the UI's store. Network results update SQL, then UI
+reacts to SQL. This avoids "replace whole list" flicker.
+
+Chat switch:
+  1. Load cached messages from SQL instantly.
+  2. Show "Refreshing..." bar if live fetch is running.
+  3. Fetch live messages, upsert new/changed into SQL, merge into UI.
+  4. If offline, SQL data only; disable send.
+
+Search:
+  - Always SQL FTS first (local).
+  - If online and query not found locally, optional server search.
+
+
+7. WRITE PATH (OPTIMISTIC + QUEUE)
+----------------------------------
+All user mutations follow the same pattern:
+
+  1. Apply change to SQL immediately (upsert chat/message/transfer).
+  2. Update UI state from SQL (optimistic).
+  3. Enqueue a sync_queue row describing the mutation.
+  4. If online, flush the queue in background.
+  5. On success, mark queue row done and update server_version.
+  6. On failure, keep queued; retry with backoff; show banner if stuck.
+
+Mutations covered:
+  - archive / unarchive
+  - block / unblock
+  - transfer mark / unmark
+  - notes save
+  - template create/delete
+  - read state (markChatRead)
+  - outgoing message send (if offline, queue send? at minimum queue mirror)
+  - contact metadata edits
+
+Rollback:
+  - For hard failures (validation/auth), revert SQL + UI and show error.
+  - For transient/network failures, keep optimistic state and queued retry.
+
+Offline send:
+  - If Telegram is down, disable composer send (cannot send to Telegram).
+  - If Telegram is up but server is down, send to Telegram, queue CRM mirror.
+
+
+8. DELTA SYNC (ONLINE: UPDATE ONLY CHANGES)
+------------------------------------------
+Never do full replace when connected. Use delta.
+
+8.1 Chat list delta
+  - Server: GET /chats?updatedSince=<iso>&limit=200&cursor=...
+  - Client sends last_chats_sync_at from SQL meta.
+  - Server returns only chats with updatedAt > updatedSince (and tombstones).
+  - Client upserts into SQL (INSERT OR REPLACE by key) and updates
+    server_version, last_chats_sync_at.
+  - Removed chats arrive as tombstones (deleted=true) and are marked deleted.
+
+8.2 Message delta
+  - Per chat: fetch messages with before/after cursor or since message id.
+  - Upsert new/changed messages by (chat_key, msg_id).
+  - Do not rewrite unchanged messages.
+
+8.3 Repeated ids delta
+  - Compute locally first from SQL chat rows (by phone/telegramUserId across
+    accounts). Write to repeated_leads.
+  - Then call server /chats/repeated-ids with ETag/If-None-Match.
+  - If 304, keep local.
+  - If 200, upsert server answer (source='server') and update badges.
+
+8.4 Transfer state delta
+  - Local transfer_state is authoritative for UI.
+  - When online, push dirty transfer rows to server (PATCH /chats/:id/transferred).
+  - Pull server transfer flags on chat delta and merge (server wins for
+    transferred state if newer).
+
+8.5 Conflict resolution
+  - CRM fields (notes, tags, archive, transfer, collision labels): server wins
+    when server_version is newer.
+  - Telegram fields (last message, preview, time, unread): Telegram wins.
+  - Local dirty rows are not overwritten by a stale server response; compare
+    local_version vs server_version.
+
+8.6 Batching/coalescing
+  - Coalesce multiple live updates for the same chat within 100-150 ms.
+  - Batch sync_queue flushes (max 50 per request) when possible.
+  - Skip writes while user is typing or scrolling.
+
+
+9. RUST / TAURI COMMAND CHANGES
+-------------------------------
+Add to main.rs and localDb.ts:
+
+Chats:
+  - cache_chats_upsert(rows)        // INSERT OR REPLACE, partial columns
+  - cache_chats_delete(keys)       // tombstone or hard delete
+  - cache_chat_get(key) -> payload
+  - cache_chats_list(limit, sinceUpdated?) -> payloads
+  - cache_chats_mark_dirty(key, dirty)
+  - cache_chats_update_fields(key, patchJson)
+
+Messages:
+  - cache_messages_upsert(rows, replaceAll=false)  // already have put; add
+    convenience wrapper
+  - cache_messages_delete(chatKey, msgIds)
+  - cache_messages_list(chatKey, limit, sinceSentAt?)
+
+Transfer:
+  - cache_transfer_set(chatKey, isTransferred, link, markedBy)
+  - cache_transfer_get(chatKey)
+  - cache_transfer_list_dirty()
+
+Repeated:
+  - cache_repeated_set(leadKey, chatKeysJson, count, collisionJson, source)
+  - cache_repeated_get(leadKey)
+  - cache_repeated_list()
+  - cache_repeated_clear()
+
+Sync queue:
+  - sync_queue_enqueue(entityType, entityKey, operation, payloadJson)
+  - sync_queue_list(limit)
+  - sync_queue_mark_done(ids)
+  - sync_queue_mark_failed(id, error, nextRetryAt)
+  - sync_queue_count()
+
+Meta:
+  - kv_get(key), kv_set(key, value) (may already be internal; expose)
+
+Migration:
+  - On open_local_db, run migrate_schema(conn) versioned.
+
+All commands must:
+  - be wrapped in transactions where multi-row.
+  - degrade silently outside Tauri.
+  - have timeouts (existing safeInvoke pattern).
+
+
+10. CLIENT INTEGRATION (Inbox.tsx)
+----------------------------------
+10.1 Mount effect
+  - Remove network from critical path.
+  - const cached = await loadCachedChats(); setChats(cached);
+  - load repeated_leads + transfer_state from SQL; apply.
+  - Start Telegram connects, server fetch, repeated fetch in parallel.
+  - Merge results via upsertDelta -> SQL -> UI.
+
+10.2 loadChats
+  - If online: fetch live dialogs, upsert into SQL, update UI.
+  - If offline: read SQL only, set status offline-cached.
+  - Never replace whole list; merge by key.
+
+10.3 Actions
+  - archive/block/transfer: update SQL + UI + enqueue.
+  - notes: save to SQL cache + enqueue.
+  - read state: update unread in SQL + enqueue markChatRead.
+  - transfer sticky tracking: write transfer_state table (not only localStorage).
+
+10.4 Repeated
+  - Compute local repeated from SQL chat rows first.
+  - Then refine with server answer when available.
+  - Cache server answer in repeated_leads (source='server').
+
+10.5 Thread (ChatThread)
+  - Load cached messages from SQL first.
+  - Fetch live, upsert new messages.
+  - On reconnect, merge missed messages (existing behavior), then upsert.
+
+10.6 Connection listeners
+  - On online: set state online-live, flushSyncQueue(), delta sync chats.
+  - On offline: set state offline-cached, pause network calls.
+  - On visible: recheck, catch up.
+
+10.7 Status model
+  - Use states from IMPLEMENTATION_PLAN 1.3.
+  - "Offline - showing saved chats" when offline-cached.
+  - "Syncing changes..." when queue non-empty.
+
+
+11. SERVER CHANGES
+------------------
+11.1 /chats
+  - Add updatedSince (ISO) filter.
+  - Add cursor pagination (already planned in Phase 4).
+  - Add deleted tombstones in response for delta.
+  - Default limit 200.
+  - Add compound indexes:
+      { orgId: 1, updatedAt: -1 }
+      { orgId: 1, telegramAccountId: 1, isArchived: 1 }
+
+11.2 /chats/repeated-ids
+  - Support If-None-Match / ETag.
+  - Return 304 when unchanged.
+  - Include updatedAt timestamp.
+
+11.3 Sync endpoints
+  - Accept batched mutations (array) for queued changes.
+  - Idempotent upserts by (orgId, chatExternalId, telegramAccountId).
+  - Return applied versions for client to update server_version.
+
+11.4 Compression + payload trimming
+  - Add compression middleware.
+  - Trim large fields; avatars cached separately.
+
+11.5 Auth/refresh unchanged.
+
+
+12. PHASES (RECOMMENDED ORDER)
+-------------------------------
+Phase 0 - Instrumentation (0.5 day)
+  [ ] Add perf marks for SQL load, first paint, delta sync, flush queue.
+  [ ] Add debug flag rd_perf_debug.
+
+Phase 1 - SQL-first read path (2 days, low risk)
+  [ ] loadCachedChats first paint; parallel Telegram/server.
+  [ ] SQL-backed transfer_state + repeated_leads tables.
+  [ ] Migrate sticky transfer tracking to SQL.
+  [ ] Compute repeated locally first.
+
+Phase 2 - Delta writes & upserts (2-3 days, medium risk)
+  [ ] Add cache_chats_upsert (not replace).
+  [ ] Add cache_messages upsert incremental.
+  [ ] Add dirty flags + local/server versions.
+  [ ] Merge live/server results via upsertDelta.
+
+Phase 3 - Sync queue + offline mutations (2-3 days, medium risk)
+  [ ] sync_queue table + commands.
+  [ ] Queue archive/block/transfer/notes/read mutations.
+  [ ] Flush on reconnect with backoff.
+  [ ] Rollback rules.
+
+Phase 4 - Server delta support (2-3 days, medium risk)
+  [ ] updatedSince on /chats.
+  [ ] ETag on repeated-ids.
+  [ ] Batched mutation endpoint.
+  [ ] Indexes + compression.
+
+Phase 5 - Polish & speed (1-2 days, low risk)
+  [ ] Debounce/batch SQL writes.
+  [ ] Skip writes while typing/scrolling.
+  [ ] requestIdleCallback for cache writes.
+  [ ] Remove redundant localStorage chat cache once SQL is trusted
+      (keep as fallback).
+
+Total: ~9-13 days. Recommended rollout: 1 -> 2 -> 3 -> 4 -> 5.
+If starting small: Phase 1 + 3 (offline usability + queued mutations) first.
+
+
+13. TESTING MATRIX
+------------------
+- Cold start online: cached chats paint < 250 ms; live merge < 2.5 s.
+- Cold start offline: full last-known inbox + threads usable; no crashes.
+- Airplane mode toggle: state flips to offline-cached; actions queue.
+- Reconnect: queue flushes; only changed rows written; no full replace.
+- Chat switch offline: cached thread instant.
+- Repeated badge offline: computed from SQL rows.
+- Transfer flag offline: persists in SQL and syncs later.
+- Large data: 1000 chats, 400 messages/chat; no jank; SQL queries < 50 ms.
+- Migration: old DB upgrades without data loss.
+- Tauri vs browser: all SQL commands degrade silently in browser.
+
+
+14. RISKS & GUARDRAILS
+-----------------------
+- SQL as source of UI truth can drift from server; reconcile via versions.
+- Dirty rows must not be overwritten by stale server responses.
+- Migration complexity: keep additive, never drop.
+- Performance: batch writes; avoid per-message SQL transactions.
+- Offline send impossible to Telegram; composer must disable send and
+  explain why.
+- Repeated local heuristic may differ from server; server wins when available.
+- Every phase must pass tsc + build + manual test matrix.
+
+
+15. APPROVAL
+------------
+Approve one option (write X):
+
+  [ ] Phase 1 only (SQL-first read path)
+  [ ] Phases 1 + 2 (read path + delta writes)
+  [ ] Phases 1 + 2 + 3 (recommended: offline usability + queued mutations)
+  [ ] All phases (full offline-first + server delta)
+
+Additional instructions / exclusions:
+______________________________________________________________
+______________________________________________________________
+______________________________________________________________
+
+Approved by: ______________________________   Date: ____________

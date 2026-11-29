@@ -8,6 +8,13 @@ const { requireAuth } = require('../middleware/auth');
 const router = express.Router();
 router.use(requireAuth);
 
+// The transfer backfill scans every message body for t.me/ links. Doing that
+// on every chat-list request made /chats slow on large orgs, so run it at most
+// once per org every five minutes. New transfers are still written directly by
+// the client's PATCH /chats/:id/transferred call.
+const TRANSFER_BACKFILL_INTERVAL_MS = 5 * 60 * 1000;
+const transferBackfillAt = new Map(); // orgId -> last run timestamp
+
 function isServiceOrSpamContact(contact) {
   if (!contact) return false;
   const tgId = String(contact.telegramUserId || '').trim();
@@ -140,6 +147,12 @@ router.get('/repeated-ids', async (req, res) => {
   // client appearing in N chats still counts as a single repeated client.
   const repeatedClientCount = Array.from(keyToAccounts.values()).filter((s) => s.size >= 2).length;
 
+  const etag = `"r-${repeatedChatIds.size}-${repeatedClientCount}-${activeChats.length}"`;
+  if (req.headers['if-none-match'] === etag) {
+    return res.status(304).end();
+  }
+  res.setHeader('ETag', etag);
+
   return res.json({
     repeatedChatIds: Array.from(repeatedChatIds),
     collisionMap,
@@ -148,7 +161,7 @@ router.get('/repeated-ids', async (req, res) => {
 });
 
 router.get('/', async (req, res) => {
-  const { scope = 'mine', filter = 'all', q } = req.query;
+  const { scope = 'mine', filter = 'all', q, updatedSince, limit } = req.query;
 
   if (scope === 'all' && req.auth.role !== 'owner') {
     return res.status(403).json({ error: 'Only owner role may request scope=all' });
@@ -173,23 +186,38 @@ router.get('/', async (req, res) => {
     query.$or = [{ agentId: subId }, { telegramAccountId: { $in: myAccountIds } }];
   }
 
-  // Backfill isTransferred for existing DB chats/messages containing t.me/ links
-  try {
-    const tmeRegex = /(?:https?:\/\/)?t\.me\//i;
-    const msgChatIds = await Message.distinct('chatId', { orgId: orgOid, text: { $regex: tmeRegex } });
-    const backfillOr = [{ lastMessagePreview: { $regex: tmeRegex } }];
-    if (msgChatIds.length > 0) backfillOr.push({ _id: { $in: msgChatIds } });
-    await Chat.updateMany(
-      { orgId: orgOid, isArchived: { $ne: true }, isTransferred: { $ne: true }, $or: backfillOr },
-      { $set: { isTransferred: true } }
-    );
-  } catch (err) {
-    console.warn('[chats] isTransferred backfill note:', err.message);
+  // Delta sync: only chats updated after the client's last sync timestamp.
+  if (updatedSince) {
+    const since = new Date(updatedSince);
+    if (!isNaN(since.getTime())) {
+      query.updatedAt = { $gt: since };
+    }
   }
 
+  // Backfill isTransferred for existing DB chats/messages containing t.me/ links.
+  // Throttled per org: this is a full message scan, so running it on every
+  // list request was a major source of slow /chats responses.
+  const backfillKey = String(orgOid);
+  if (Date.now() - (transferBackfillAt.get(backfillKey) || 0) > TRANSFER_BACKFILL_INTERVAL_MS) {
+    transferBackfillAt.set(backfillKey, Date.now());
+    try {
+      const tmeRegex = /(?:https?:\/\/)?t\.me\//i;
+      const msgChatIds = await Message.distinct('chatId', { orgId: orgOid, text: { $regex: tmeRegex } });
+      const backfillOr = [{ lastMessagePreview: { $regex: tmeRegex } }];
+      if (msgChatIds.length > 0) backfillOr.push({ _id: { $in: msgChatIds } });
+      await Chat.updateMany(
+        { orgId: orgOid, isArchived: { $ne: true }, isTransferred: { $ne: true }, $or: backfillOr },
+        { $set: { isTransferred: true } }
+      );
+    } catch (err) {
+      console.warn('[chats] isTransferred backfill note:', err.message);
+    }
+  }
+
+  const parsedLimit = Math.min(Math.max(parseInt(limit, 10) || 1000, 1), 1000);
   let chats = await Chat.find(query)
-    .sort({ lastMessageAt: -1 })
-    .limit(1000)
+    .sort(updatedSince ? { updatedAt: -1 } : { lastMessageAt: -1 })
+    .limit(parsedLimit)
     .populate({
       path: 'contactId',
       populate: [
@@ -258,7 +286,7 @@ router.get('/', async (req, res) => {
     );
   }
 
-  return res.json({ chats });
+  return res.json({ chats, serverTime: new Date().toISOString() });
 });
 
 router.patch('/:id/archive', async (req, res) => {

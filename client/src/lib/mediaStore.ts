@@ -42,10 +42,28 @@ export function mediaUrl(fileName: string): string {
   return `media://localhost/${encoded}`;
 }
 
+const mediaRefCache = new Map<string, string>();
+
+export function getCachedMediaRef(key: string): string | undefined {
+  return mediaRefCache.get(key);
+}
+
+export function setCachedMediaRef(key: string, url: string): void {
+  if (!key || !url) return;
+  if (mediaRefCache.size >= 2000) {
+    const first = mediaRefCache.keys().next().value;
+    if (first) mediaRefCache.delete(first);
+  }
+  mediaRefCache.set(key, url);
+}
+
 /** Store a data URL on disk and return its `media://` URL (or null outside Tauri). */
 export async function storeMediaDataUrl(key: string, dataUrl: string): Promise<string | null> {
+  if (key && dataUrl) setCachedMediaRef(key, dataUrl);
   if (!isTauriEnvironment() || !dataUrl || !dataUrl.startsWith('data:')) return null;
   const fileName = await safeInvoke<string>('media_store', { key, data: dataUrl });
   if (!fileName) return null;
-  return mediaUrl(fileName);
+  const url = mediaUrl(fileName);
+  setCachedMediaRef(key, url);
+  return url;
 }

@@ -19,5 +19,9 @@ const chatSchema = new Schema(
 );
 
 chatSchema.index({ orgId: 1, telegramAccountId: 1, externalChatId: 1 }, { unique: true });
+// Delta-sync and listing performance indexes.
+chatSchema.index({ orgId: 1, updatedAt: -1 });
+chatSchema.index({ orgId: 1, telegramAccountId: 1, isArchived: 1 });
+chatSchema.index({ orgId: 1, lastMessageAt: -1 });
 
 module.exports = model('Chat', chatSchema);

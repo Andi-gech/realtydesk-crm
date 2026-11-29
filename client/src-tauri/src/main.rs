@@ -101,7 +101,12 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
          username TEXT NOT NULL,
          phone TEXT NOT NULL,
          payload TEXT NOT NULL,
-         updated_at INTEGER NOT NULL
+         updated_at INTEGER NOT NULL,
+         dirty INTEGER NOT NULL DEFAULT 0,
+         deleted INTEGER NOT NULL DEFAULT 0,
+         source TEXT,
+         local_version INTEGER NOT NULL DEFAULT 0,
+         server_version INTEGER
      );
      CREATE INDEX IF NOT EXISTS idx_chats_updated ON chats(updated_at DESC);
      CREATE TABLE IF NOT EXISTS messages (
@@ -110,13 +115,46 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
          sent_at INTEGER NOT NULL,
          text TEXT NOT NULL,
          payload TEXT NOT NULL,
+         dirty INTEGER NOT NULL DEFAULT 0,
+         deleted INTEGER NOT NULL DEFAULT 0,
          PRIMARY KEY (chat_key, msg_id)
      );
      CREATE INDEX IF NOT EXISTS idx_messages_chat_sent ON messages(chat_key, sent_at DESC);
      CREATE TABLE IF NOT EXISTS kv (
          key TEXT PRIMARY KEY,
          value TEXT NOT NULL
-     );";
+     );
+     CREATE TABLE IF NOT EXISTS transfer_state (
+         chat_key TEXT PRIMARY KEY,
+         is_transferred INTEGER NOT NULL DEFAULT 0,
+         transfer_link TEXT,
+         marked_at INTEGER,
+         marked_by TEXT,
+         synced INTEGER NOT NULL DEFAULT 0,
+         updated_at INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS repeated_leads (
+         lead_key TEXT PRIMARY KEY,
+         chat_keys TEXT NOT NULL DEFAULT '[]',
+         count INTEGER NOT NULL DEFAULT 0,
+         collision_map TEXT NOT NULL DEFAULT '{}',
+         is_repeated INTEGER NOT NULL DEFAULT 0,
+         computed_at INTEGER NOT NULL,
+         source TEXT NOT NULL DEFAULT 'local'
+     );
+     CREATE TABLE IF NOT EXISTS sync_queue (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         entity_type TEXT NOT NULL,
+         entity_key TEXT NOT NULL,
+         operation TEXT NOT NULL,
+         payload TEXT NOT NULL,
+         attempts INTEGER NOT NULL DEFAULT 0,
+         next_retry_at INTEGER NOT NULL,
+         created_at INTEGER NOT NULL,
+         last_error TEXT
+     );
+     CREATE INDEX IF NOT EXISTS idx_sync_queue_retry ON sync_queue(next_retry_at);
+     CREATE INDEX IF NOT EXISTS idx_transfer_synced ON transfer_state(synced);";
 
 const FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS chats_fts USING fts5(
          key UNINDEXED,
@@ -133,12 +171,79 @@ const FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS chats_fts USING fts5(
          tokenize='unicode61'
      );";
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table)).map_err(|e| e.to_string())?;
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !columns.iter().any(|c| c == column) {
+        conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, decl), [])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn migrate_local_db(conn: &Connection) -> Result<(), String> {
+    for (col, decl) in [
+        ("dirty", "INTEGER NOT NULL DEFAULT 0"),
+        ("deleted", "INTEGER NOT NULL DEFAULT 0"),
+        ("source", "TEXT"),
+        ("local_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("server_version", "INTEGER"),
+    ] {
+        ensure_column(conn, "chats", col, decl)?;
+    }
+    for (col, decl) in [
+        ("dirty", "INTEGER NOT NULL DEFAULT 0"),
+        ("deleted", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        ensure_column(conn, "messages", col, decl)?;
+    }
+    // Ensure new tables exist even if SCHEMA_SQL path skipped.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS transfer_state (
+            chat_key TEXT PRIMARY KEY,
+            is_transferred INTEGER NOT NULL DEFAULT 0,
+            transfer_link TEXT,
+            marked_at INTEGER,
+            marked_by TEXT,
+            synced INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS repeated_leads (
+            lead_key TEXT PRIMARY KEY,
+            chat_keys TEXT NOT NULL DEFAULT '[]',
+            count INTEGER NOT NULL DEFAULT 0,
+            collision_map TEXT NOT NULL DEFAULT '{}',
+            is_repeated INTEGER NOT NULL DEFAULT 0,
+            computed_at INTEGER NOT NULL,
+            source TEXT NOT NULL DEFAULT 'local'
+        );
+        CREATE TABLE IF NOT EXISTS sync_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_type TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            last_error TEXT
+        );",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn open_local_db(app: &tauri::App) -> Result<DbState, Box<dyn std::error::Error>> {
     let dir = app.path().app_data_dir()?;
     std::fs::create_dir_all(&dir)?;
     let conn = Connection::open(dir.join("realtydesk.db"))?;
 
     conn.execute_batch(SCHEMA_SQL)?;
+    migrate_local_db(&conn).map_err(|e| Box::<dyn std::error::Error>::from(e))?;
 
     // FTS5 is optional: if the bundled SQLite was built without it, the app
     // still works (local search just falls back to the in-memory list).
@@ -579,6 +684,321 @@ fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Offline-first helpers: kv, upsert, transfer state, repeated leads, sync queue
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn kv_get(state: tauri::State<'_, DbState>, key: String) -> Result<Option<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT value FROM kv WHERE key = ?1").map_err(|e| e.to_string())?;
+    match stmt.query_row(params![key], |row| row.get::<_, String>(0)) {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn kv_set(state: tauri::State<'_, DbState>, key: String, value: String) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)", params![key, value])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn cache_chats_upsert(state: tauri::State<'_, DbState>, rows: Vec<ChatCacheRow>) -> Result<(), String> {
+    let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO chats
+                 (key, account_id, name, preview, username, phone, payload, updated_at, dirty, deleted, source, local_version, server_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, 0, NULL)
+                 ON CONFLICT(key) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    name = excluded.name,
+                    preview = excluded.preview,
+                    username = excluded.username,
+                    phone = excluded.phone,
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at,
+                    deleted = 0,
+                    source = COALESCE(excluded.source, chats.source),
+                    dirty = chats.dirty",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            let sort_key = now - idx as i64;
+            let source: Option<String> = None;
+            insert
+                .execute(params![
+                    row.key,
+                    row.account_id,
+                    row.name,
+                    row.preview,
+                    row.username,
+                    row.phone,
+                    row.payload,
+                    sort_key,
+                    source
+                ])
+                .map_err(|e| e.to_string())?;
+            if state.has_fts {
+                // best-effort fts refresh
+                let _ = tx.execute("DELETE FROM chats_fts WHERE key = ?1", params![row.key]);
+                let _ = tx.execute(
+                    "INSERT INTO chats_fts (key, name, preview, username, phone) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![row.key, row.name, row.preview, row.username, row.phone],
+                );
+            }
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cache_chats_mark_dirty(state: tauri::State<'_, DbState>, key: String, dirty: bool) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute("UPDATE chats SET dirty = ?1, local_version = local_version + 1, updated_at = ?2 WHERE key = ?3",
+        params![if dirty {1} else {0}, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0), key])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn cache_chats_delete(state: tauri::State<'_, DbState>, keys: Vec<String>) -> Result<(), String> {
+    let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    for key in keys {
+        tx.execute("UPDATE chats SET deleted = 1, dirty = 1, updated_at = ?1 WHERE key = ?2", params![now, key])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cache_transfer_set(
+    state: tauri::State<'_, DbState>,
+    chat_key: String,
+    is_transferred: bool,
+    transfer_link: Option<String>,
+    marked_by: Option<String>,
+    synced: bool,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    conn.execute(
+        "INSERT OR REPLACE INTO transfer_state (chat_key, is_transferred, transfer_link, marked_at, marked_by, synced, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![chat_key, if is_transferred {1} else {0}, transfer_link, now, marked_by, if synced {1} else {0}, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn cache_transfer_get(state: tauri::State<'_, DbState>, chat_key: String) -> Result<Option<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT chat_key, is_transferred, transfer_link, marked_at, marked_by, synced, updated_at FROM transfer_state WHERE chat_key = ?1").map_err(|e| e.to_string())?;
+    let res = stmt.query_row(params![chat_key], |row| {
+        Ok(serde_json::json!({
+            "chatKey": row.get::<_, String>(0)?,
+            "isTransferred": row.get::<_, i64>(1)? == 1,
+            "transferLink": row.get::<_, Option<String>>(2)?,
+            "markedAt": row.get::<_, Option<i64>>(3)?,
+            "markedBy": row.get::<_, Option<String>>(4)?,
+            "synced": row.get::<_, i64>(5)? == 1,
+            "updatedAt": row.get::<_, i64>(6)?,
+        }).to_string())
+    });
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn cache_transfer_list(state: tauri::State<'_, DbState>) -> Result<Vec<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT chat_key, is_transferred, transfer_link, marked_at, marked_by, synced, updated_at FROM transfer_state").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| {
+        Ok(serde_json::json!({
+            "chatKey": row.get::<_, String>(0)?,
+            "isTransferred": row.get::<_, i64>(1)? == 1,
+            "transferLink": row.get::<_, Option<String>>(2)?,
+            "markedAt": row.get::<_, Option<i64>>(3)?,
+            "markedBy": row.get::<_, Option<String>>(4)?,
+            "synced": row.get::<_, i64>(5)? == 1,
+            "updatedAt": row.get::<_, i64>(6)?,
+        }).to_string())
+    }).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r.map_err(|e| e.to_string())?); }
+    Ok(out)
+}
+
+#[tauri::command]
+fn cache_transfer_list_dirty(state: tauri::State<'_, DbState>) -> Result<Vec<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT chat_key, is_transferred, transfer_link, marked_at, marked_by, synced, updated_at FROM transfer_state WHERE synced = 0").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| {
+        Ok(serde_json::json!({
+            "chatKey": row.get::<_, String>(0)?,
+            "isTransferred": row.get::<_, i64>(1)? == 1,
+            "transferLink": row.get::<_, Option<String>>(2)?,
+            "markedAt": row.get::<_, Option<i64>>(3)?,
+            "markedBy": row.get::<_, Option<String>>(4)?,
+            "synced": row.get::<_, i64>(5)? == 1,
+            "updatedAt": row.get::<_, i64>(6)?,
+        }).to_string())
+    }).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r.map_err(|e| e.to_string())?); }
+    Ok(out)
+}
+
+#[tauri::command]
+fn cache_transfer_mark_synced(state: tauri::State<'_, DbState>, chat_key: String, synced: bool) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute("UPDATE transfer_state SET synced = ?1 WHERE chat_key = ?2", params![if synced {1} else {0}, chat_key])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn cache_repeated_set(
+    state: tauri::State<'_, DbState>,
+    lead_key: String,
+    chat_keys_json: String,
+    count: i64,
+    collision_json: String,
+    is_repeated: bool,
+    source: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    conn.execute(
+        "INSERT OR REPLACE INTO repeated_leads (lead_key, chat_keys, count, collision_map, is_repeated, computed_at, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![lead_key, chat_keys_json, count, collision_json, if is_repeated {1} else {0}, now, source],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn cache_repeated_list(state: tauri::State<'_, DbState>) -> Result<Vec<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT lead_key, chat_keys, count, collision_map, is_repeated, computed_at, source FROM repeated_leads").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| {
+        Ok(serde_json::json!({
+            "leadKey": row.get::<_, String>(0)?,
+            "chatKeys": row.get::<_, String>(1)?,
+            "count": row.get::<_, i64>(2)?,
+            "collisionMap": row.get::<_, String>(3)?,
+            "isRepeated": row.get::<_, i64>(4)? == 1,
+            "computedAt": row.get::<_, i64>(5)?,
+            "source": row.get::<_, String>(6)?,
+        }).to_string())
+    }).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r.map_err(|e| e.to_string())?); }
+    Ok(out)
+}
+
+#[tauri::command]
+fn cache_repeated_clear(state: tauri::State<'_, DbState>) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM repeated_leads", []).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_queue_enqueue(
+    state: tauri::State<'_, DbState>,
+    entity_type: String,
+    entity_key: String,
+    operation: String,
+    payload: String,
+) -> Result<i64, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    conn.execute(
+        "INSERT INTO sync_queue (entity_type, entity_key, operation, payload, attempts, next_retry_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+        params![entity_type, entity_key, operation, payload, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn.last_insert_rowid())
+}
+
+#[tauri::command]
+fn sync_queue_list(state: tauri::State<'_, DbState>, limit: Option<usize>) -> Result<Vec<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let mut stmt = conn.prepare(
+        "SELECT id, entity_type, entity_key, operation, payload, attempts, next_retry_at, created_at, last_error
+         FROM sync_queue WHERE next_retry_at <= ?1 ORDER BY created_at ASC LIMIT ?2"
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![now, limit.unwrap_or(100) as i64], |row| {
+        Ok(serde_json::json!({
+            "id": row.get::<_, i64>(0)?,
+            "entityType": row.get::<_, String>(1)?,
+            "entityKey": row.get::<_, String>(2)?,
+            "operation": row.get::<_, String>(3)?,
+            "payload": row.get::<_, String>(4)?,
+            "attempts": row.get::<_, i64>(5)?,
+            "nextRetryAt": row.get::<_, i64>(6)?,
+            "createdAt": row.get::<_, i64>(7)?,
+            "lastError": row.get::<_, Option<String>>(8)?,
+        }).to_string())
+    }).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r.map_err(|e| e.to_string())?); }
+    Ok(out)
+}
+
+#[tauri::command]
+fn sync_queue_mark_done(state: tauri::State<'_, DbState>, ids: Vec<i64>) -> Result<(), String> {
+    if ids.is_empty() { return Ok(()); }
+    let mut conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for id in ids {
+        tx.execute("DELETE FROM sync_queue WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn sync_queue_mark_failed(state: tauri::State<'_, DbState>, id: i64, error: String, next_retry_at: i64) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE sync_queue SET attempts = attempts + 1, last_error = ?1, next_retry_at = ?2 WHERE id = ?3",
+        params![error, next_retry_at, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_queue_count(state: tauri::State<'_, DbState>) -> Result<i64, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM sync_queue", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -679,6 +1099,24 @@ fn main() {
             cache_messages_load,
             cache_messages_load_stream,
             cache_clear,
+            cache_chats_upsert,
+            cache_chats_mark_dirty,
+            cache_chats_delete,
+            kv_get,
+            kv_set,
+            cache_transfer_set,
+            cache_transfer_get,
+            cache_transfer_list,
+            cache_transfer_list_dirty,
+            cache_transfer_mark_synced,
+            cache_repeated_set,
+            cache_repeated_list,
+            cache_repeated_clear,
+            sync_queue_enqueue,
+            sync_queue_list,
+            sync_queue_mark_done,
+            sync_queue_mark_failed,
+            sync_queue_count,
             media_store,
             debug_log,
             toast_show
