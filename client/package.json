@@ -1,6 +1,6 @@
 {
   "name": "realtydesk-client",
-  "version": "0.1.7",
+  "version": "1.8.0",
   "private": true,
   "description": "RealtyDesk CRM desktop client (Tauri + React). Same binary serves Agent Mode and Owner Mode. See ../docs/BUILD_SPEC.md.",
   "scripts": {

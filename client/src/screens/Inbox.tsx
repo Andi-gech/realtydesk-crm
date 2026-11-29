@@ -535,6 +535,59 @@ function dedupeChatsByKey(chats: any[]): any[] {
 }
 
 /**
+ * Merge a single incoming chat into an existing chat row, preserving fresher
+ * live data and CRM fields. Used by both full and delta list merges.
+ */
+function mergeChat(old: any, inc: any, selectedChatId?: string | null): any {
+  const incTs = chatSortTime(inc);
+  const oldTs = chatSortTime(old);
+  const oldIsNewer = oldTs > incTs + 1000;
+  const selected = Boolean(
+    selectedChatId &&
+      (inc._id === selectedChatId ||
+        inc.externalChatId === selectedChatId ||
+        old._id === selectedChatId ||
+        old.externalChatId === selectedChatId)
+  );
+
+  const base: any = {
+    ...old,
+    ...inc,
+    entity: inc.entity || old.entity,
+    inputEntity: inc.inputEntity || old.inputEntity,
+    telegramAccountId: inc.telegramAccountId || old.telegramAccountId,
+    telegramAccount: inc.telegramAccount || old.telegramAccount,
+    lastMessageDirection: inc.lastMessageDirection || old.lastMessageDirection,
+    contactId: {
+      ...(old.contactId || {}),
+      ...(inc.contactId || {}),
+      avatarUrl: inc.contactId?.avatarUrl || old.contactId?.avatarUrl,
+      savedName: inc.contactId?.savedName || old.contactId?.savedName,
+      displayName: inc.contactId?.displayName || old.contactId?.displayName,
+      firstName: inc.contactId?.firstName || old.contactId?.firstName,
+      lastName: inc.contactId?.lastName || old.contactId?.lastName,
+      username: inc.contactId?.username || old.contactId?.username,
+      phoneNumber: inc.contactId?.phoneNumber || old.contactId?.phoneNumber,
+    },
+  };
+
+  if (oldIsNewer) {
+    base.lastMessageAt = old.lastMessageAt;
+    base.lastMessagePreview = old.lastMessagePreview ?? inc.lastMessagePreview;
+    base.lastMessageDirection = old.lastMessageDirection || inc.lastMessageDirection;
+    base.unreadCount = selected ? 0 : Math.max(Number(old.unreadCount || 0), Number(inc.unreadCount || 0));
+  } else {
+    base.lastMessageAt = inc.lastMessageAt || old.lastMessageAt;
+    base.lastMessagePreview = inc.lastMessagePreview ?? old.lastMessagePreview;
+    base.lastMessageDirection = inc.lastMessageDirection || old.lastMessageDirection;
+    base.unreadCount = selected ? 0 : Number(inc.unreadCount ?? old.unreadCount ?? 0);
+  }
+
+  if (selected) base.unreadCount = 0;
+  return base;
+}
+
+/**
  * Merge an authoritative fetched list into the current list without rolling back
  * fresher live updates. Incoming provides structure/authoritative CRM fields;
  * previous wins for newer last message/unread when it is clearly fresher.
@@ -556,52 +609,7 @@ function mergeChatLists(
       return selected ? { ...inc, unreadCount: 0 } : inc;
     }
 
-    const incTs = chatSortTime(inc);
-    const oldTs = chatSortTime(old);
-    const oldIsNewer = oldTs > incTs + 1000;
-    const selected = Boolean(
-      selectedChatId &&
-        (inc._id === selectedChatId ||
-          inc.externalChatId === selectedChatId ||
-          old._id === selectedChatId ||
-          old.externalChatId === selectedChatId)
-    );
-
-    const base: any = {
-      ...old,
-      ...inc,
-      entity: inc.entity || old.entity,
-      inputEntity: inc.inputEntity || old.inputEntity,
-      telegramAccountId: inc.telegramAccountId || old.telegramAccountId,
-      telegramAccount: inc.telegramAccount || old.telegramAccount,
-      lastMessageDirection: inc.lastMessageDirection || old.lastMessageDirection,
-      contactId: {
-        ...(old.contactId || {}),
-        ...(inc.contactId || {}),
-        avatarUrl: inc.contactId?.avatarUrl || old.contactId?.avatarUrl,
-        savedName: inc.contactId?.savedName || old.contactId?.savedName,
-        displayName: inc.contactId?.displayName || old.contactId?.displayName,
-        firstName: inc.contactId?.firstName || old.contactId?.firstName,
-        lastName: inc.contactId?.lastName || old.contactId?.lastName,
-        username: inc.contactId?.username || old.contactId?.username,
-        phoneNumber: inc.contactId?.phoneNumber || old.contactId?.phoneNumber,
-      },
-    };
-
-    if (oldIsNewer) {
-      base.lastMessageAt = old.lastMessageAt;
-      base.lastMessagePreview = old.lastMessagePreview ?? inc.lastMessagePreview;
-      base.lastMessageDirection = old.lastMessageDirection || inc.lastMessageDirection;
-      base.unreadCount = selected ? 0 : Math.max(Number(old.unreadCount || 0), Number(inc.unreadCount || 0));
-    } else {
-      base.lastMessageAt = inc.lastMessageAt || old.lastMessageAt;
-      base.lastMessagePreview = inc.lastMessagePreview ?? old.lastMessagePreview;
-      base.lastMessageDirection = inc.lastMessageDirection || old.lastMessageDirection;
-      base.unreadCount = selected ? 0 : Number(inc.unreadCount ?? old.unreadCount ?? 0);
-    }
-
-    if (selected) base.unreadCount = 0;
-    return base;
+    return mergeChat(old, inc, selectedChatId);
   });
 
   // Keep pending/live-only chats that were not present in the fetched snapshot.
@@ -613,6 +621,25 @@ function mergeChatLists(
     }
   }
 
+  return sortChatsByRecent(dedupeChatsByKey(merged));
+}
+
+/**
+ * Delta merge: upsert incoming chats into the previous list without dropping
+ * chats that are absent from the (partial) server response.
+ */
+function mergeDeltaChatLists(prev: any[], incoming: any[], selectedChatId?: string | null): any[] {
+  const merged = [...prev];
+  for (const inc of incoming) {
+    const key = getChatKey(inc);
+    const idx = merged.findIndex((c) => getChatKey(c) === key);
+    if (idx >= 0) {
+      merged[idx] = mergeChat(merged[idx], inc, selectedChatId);
+    } else {
+      const selected = Boolean(selectedChatId && (inc._id === selectedChatId || inc.externalChatId === selectedChatId));
+      merged.push(selected ? { ...inc, unreadCount: 0 } : inc);
+    }
+  }
   return sortChatsByRecent(dedupeChatsByKey(merged));
 }
 
@@ -1830,7 +1857,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
           seedKnownClients(chats);
           const initialChats = mergePendingNewChats(chats);
           const pendingKeys = new Set(pendingNewChats.current.keys());
-          setChats((prev) => mergeChatLists(prev, initialChats, selectedChatIdRef.current, pendingKeys));
+          setChats((prev) => mergeDeltaChatLists(prev, initialChats, selectedChatIdRef.current));
           setSelectedChatId((curr) => {
             if (curr && initialChats.some((c: any) => c._id === curr || c.externalChatId === curr)) return curr;
             if (isNarrowViewport()) return null;
