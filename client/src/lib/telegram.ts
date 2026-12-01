@@ -534,14 +534,17 @@ function isAuthDeadError(err: any): boolean {
 async function activateClient(client: TelegramClient): Promise<ActivateResult> {
   try {
     if (!client.connected) {
-      await withTimeout(client.connect(), 25000);
+      // Generous connect/auth budgets: on 2G/3G a healthy Telegram handshake
+      // can take well over 20 s, and treating that as offline caused the app
+      // to give up just before the socket came up.
+      await withTimeout(client.connect(), 45000);
     }
     if (!client.connected) return 'offline';
     // Caches the self input peer (needed by the event dispatcher) and confirms
     // the session is still authorised.
-    await withTimeout(client.getMe(), 15000);
+    await withTimeout(client.getMe(), 30000);
     try {
-      await withTimeout(client.invoke(new Api.updates.GetState()), 10000);
+      await withTimeout(client.invoke(new Api.updates.GetState()), 15000);
     } catch {}
     return client.connected ? 'ok' : 'offline';
   } catch (err) {
@@ -693,19 +696,30 @@ export function setupUpdateListener(
     text: string;
     direction: 'in' | 'out';
     senderUserId: string;
+    senderName?: string;
+    isGroup?: boolean;
     date: Date;
   }) => void
 ): () => void {
   if (!client) return () => {};
 
   const handler = (event: NewMessageEvent) => {
-    const msg = event.message;
+    const msg = event.message as any;
     if (!msg || !msg.message) return;
 
     const chatExternalId = String(msg.chatId || msg.peerId);
     const telegramMessageId = String(msg.id);
     const direction = msg.out ? 'out' : 'in';
     const senderUserId = String(msg.senderId || '');
+    const sender = msg.sender;
+    const fullName = sender ? [sender.firstName, sender.lastName].filter(Boolean).join(' ').trim() : '';
+    const senderName =
+      fullName ||
+      (typeof sender?.title === 'string' ? sender.title.trim() : '') ||
+      (sender?.username ? `@${String(sender.username).replace(/^@/, '')}` : '') ||
+      (typeof msg.postAuthor === 'string' ? msg.postAuthor.trim() : '') ||
+      undefined;
+    const isGroup = Boolean(msg.isGroup);
 
     onMessage({
       telegramMessageId,
@@ -713,6 +727,8 @@ export function setupUpdateListener(
       text: msg.message,
       direction,
       senderUserId,
+      senderName,
+      isGroup,
       date: new Date(msg.date * 1000),
     });
   };

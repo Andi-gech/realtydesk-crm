@@ -1802,6 +1802,13 @@ label > .form-hint {
   min-width: 0;
 }
 
+.group-chat-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--muted);
+}
+
 .contact-name {
   font-size: 13.5px;
   font-weight: 500;
@@ -1877,6 +1884,7 @@ label > .form-hint {
 .blocked-badge,
 .archived-badge,
 .agent-badge,
+.group-badge,
 .dup-badge,
 .status-pill {
   display: inline-flex;
@@ -1908,6 +1916,12 @@ label > .form-hint {
 .agent-badge {
   background: var(--accent-tint);
   color: var(--accent-strong);
+}
+
+.group-badge {
+  gap: 4px;
+  background: var(--pill-neutral-bg);
+  color: var(--pill-neutral-ink);
 }
 
 .dup-badge {
@@ -2432,6 +2446,40 @@ label > .form-hint {
   border-bottom-left-radius: 4px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
+
+.bubble-sender-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bubble-sender-name + .bubble-media-wrapper,
+.bubble-sender-name + .bubble-media-grid,
+.bubble-sender-name + .bubble-reply-quote {
+  margin-top: 2px;
+}
+
+.bubble-sender-name.sender-color-0 { color: #60a5fa; }
+.bubble-sender-name.sender-color-1 { color: #34d399; }
+.bubble-sender-name.sender-color-2 { color: #fbbf24; }
+.bubble-sender-name.sender-color-3 { color: #c084fc; }
+.bubble-sender-name.sender-color-4 { color: #22d3ee; }
+.bubble-sender-name.sender-color-5 { color: #fb7185; }
+.bubble-sender-name.sender-color-6 { color: #a3e635; }
+.bubble-sender-name.sender-color-7 { color: #a5b4fc; }
+
+:root[data-theme="light"] .bubble-sender-name.sender-color-0 { color: #1b4b8f; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-1 { color: #1c5c3f; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-2 { color: #9a5210; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-3 { color: #6b388c; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-4 { color: #0e6b74; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-5 { color: #9f2730; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-6 { color: #4c5326; }
+:root[data-theme="light"] .bubble-sender-name.sender-color-7 { color: #3f4275; }
 
 .bubble-text {
   margin: 0;

@@ -10,6 +10,9 @@ const chatSchema = new Schema(
     title: { type: String }, // Telegram chat title or contact name
     lastMessageAt: { type: Date, index: true },
     lastMessagePreview: { type: String },
+    lastMessageDirection: { type: String, enum: ['in', 'out'] },
+    lastMessageSenderName: { type: String },
+    isGroup: { type: Boolean, default: false },
     unreadCount: { type: Number, default: 0 },
     isArchived: { type: Boolean, default: false, index: true },
     isBlocked: { type: Boolean, default: false, index: true },

@@ -7,6 +7,7 @@ const messageSchema = new Schema(
     direction: { type: String, enum: ['in', 'out'], required: true },
     senderType: { type: String, enum: ['contact', 'agent', 'owner'], required: true },
     senderId: { type: Schema.Types.Mixed }, // Agent._id or Owner._id or telegram user id
+    senderName: { type: String },
     text: { type: String },
     mediaRef: { type: String }, // pointer to media storage, not the file itself
     telegramMessageId: { type: String, required: true },

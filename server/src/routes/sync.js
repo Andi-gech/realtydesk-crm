@@ -35,7 +35,7 @@ function resolveMessageSender(message, auth) {
  * }
  */
 router.post('/messages', async (req, res) => {
-  const { telegramAccountId, chatExternalId, contact, isArchived, messages } = req.body || {};
+  const { telegramAccountId, chatExternalId, contact, isArchived, isGroup, messages } = req.body || {};
 
   if (!telegramAccountId || !chatExternalId || !Array.isArray(messages)) {
     return res.status(400).json({ error: 'telegramAccountId, chatExternalId, messages[] are required' });
@@ -80,9 +80,11 @@ router.post('/messages', async (req, res) => {
       title: contact?.displayName || contact?.savedName || undefined,
       isArchived: Boolean(isArchived),
       isBlocked: Boolean(contact?.isBlocked),
+      isGroup: Boolean(isGroup),
     });
   } else {
     if (isArchived !== undefined) chat.isArchived = Boolean(isArchived);
+    if (isGroup !== undefined) chat.isGroup = Boolean(isGroup);
     if (contact?.isBlocked !== undefined) chat.isBlocked = Boolean(contact.isBlocked);
     if (contact?.displayName || contact?.savedName) {
       chat.title = contact.displayName || contact.savedName;
@@ -91,18 +93,24 @@ router.post('/messages', async (req, res) => {
 
   let lastMessageAt = chat.lastMessageAt;
   let lastMessagePreview = chat.lastMessagePreview;
+  let lastMessageDirection = chat.lastMessageDirection;
+  let lastMessageSenderName = chat.lastMessageSenderName;
   let unreadIncrement = 0;
 
   const messageOps = [];
   for (const m of messages) {
     if (!m.telegramMessageId || !m.sentAt) continue;
     const { senderType, senderId } = resolveMessageSender(m, req.auth);
+    const direction = m.direction === 'out' ? 'out' : 'in';
+    const senderName = m.senderName ? String(m.senderName).trim() : undefined;
     const sentAt = new Date(m.sentAt);
-    if (!lastMessageAt || sentAt > lastMessageAt) {
+    if (!lastMessageAt || sentAt >= lastMessageAt) {
       lastMessageAt = sentAt;
       lastMessagePreview = (m.text || '').slice(0, 140);
+      lastMessageDirection = direction;
+      lastMessageSenderName = direction === 'out' ? undefined : senderName;
     }
-    if (m.direction !== 'out') unreadIncrement += 1;
+    if (direction !== 'out') unreadIncrement += 1;
 
     messageOps.push({
       updateOne: {
@@ -111,7 +119,7 @@ router.post('/messages', async (req, res) => {
           $setOnInsert: {
             chatId: chat._id,
             orgId: req.auth.orgId,
-            direction: m.direction === 'out' ? 'out' : 'in',
+            direction,
             senderType,
             senderId,
             telegramMessageId: String(m.telegramMessageId),
@@ -120,6 +128,7 @@ router.post('/messages', async (req, res) => {
           $set: {
             ...(m.text !== undefined ? { text: m.text } : {}),
             ...(m.mediaRef ? { mediaRef: m.mediaRef } : {}),
+            ...(senderName ? { senderName } : {}),
           },
         },
         upsert: true,
@@ -137,6 +146,8 @@ router.post('/messages', async (req, res) => {
 
   chat.lastMessageAt = lastMessageAt;
   chat.lastMessagePreview = lastMessagePreview;
+  chat.lastMessageDirection = lastMessageDirection;
+  chat.lastMessageSenderName = lastMessageSenderName;
   chat.unreadCount = (chat.unreadCount || 0) + unreadIncrement;
   if (
     !chat.isArchived &&
@@ -177,7 +188,7 @@ router.post('/batch-messages', async (req, res) => {
   let chatsSynced = 0;
 
   for (const item of items) {
-    const { chatExternalId, contact, isArchived, messages = [] } = item;
+    const { chatExternalId, contact, isArchived, isGroup, messages = [] } = item;
     if (!chatExternalId) continue;
 
     try {
@@ -212,9 +223,11 @@ router.post('/batch-messages', async (req, res) => {
           title: contact?.displayName || contact?.savedName || undefined,
           isArchived: Boolean(isArchived),
           isBlocked: Boolean(contact?.isBlocked),
+          isGroup: Boolean(isGroup),
         });
       } else {
         if (isArchived !== undefined) chat.isArchived = Boolean(isArchived);
+        if (isGroup !== undefined) chat.isGroup = Boolean(isGroup);
         if (contact?.isBlocked !== undefined) chat.isBlocked = Boolean(contact.isBlocked);
         if (contact?.displayName || contact?.savedName) {
           chat.title = contact.displayName || contact.savedName;
@@ -223,12 +236,16 @@ router.post('/batch-messages', async (req, res) => {
 
       let lastMessageAt = chat.lastMessageAt;
       let lastMessagePreview = chat.lastMessagePreview;
+      let lastMessageDirection = chat.lastMessageDirection;
+      let lastMessageSenderName = chat.lastMessageSenderName;
       let unreadIncrement = 0;
 
       if (item.lastMessageAt) {
         const itemDate = new Date(item.lastMessageAt);
-        if (!lastMessageAt || itemDate > lastMessageAt) {
+        if (!lastMessageAt || itemDate >= lastMessageAt) {
           lastMessageAt = itemDate;
+          if (item.lastMessageDirection) lastMessageDirection = item.lastMessageDirection;
+          if (item.lastMessageSenderName !== undefined) lastMessageSenderName = item.lastMessageSenderName;
         }
       }
       if (item.lastMessagePreview && !lastMessagePreview) {
@@ -242,12 +259,16 @@ router.post('/batch-messages', async (req, res) => {
       for (const m of messages) {
         if (!m.telegramMessageId || !m.sentAt) continue;
         const { senderType, senderId } = resolveMessageSender(m, req.auth);
+        const direction = m.direction === 'out' ? 'out' : 'in';
+        const senderName = m.senderName ? String(m.senderName).trim() : undefined;
         const sentAt = new Date(m.sentAt);
-        if (!lastMessageAt || sentAt > lastMessageAt) {
+        if (!lastMessageAt || sentAt >= lastMessageAt) {
           lastMessageAt = sentAt;
           lastMessagePreview = (m.text || '').slice(0, 140);
+          lastMessageDirection = direction;
+          lastMessageSenderName = direction === 'out' ? undefined : senderName;
         }
-        if (m.direction !== 'out') unreadIncrement += 1;
+        if (direction !== 'out') unreadIncrement += 1;
 
         messageOps.push({
           updateOne: {
@@ -256,7 +277,7 @@ router.post('/batch-messages', async (req, res) => {
               $setOnInsert: {
                 chatId: chat._id,
                 orgId: req.auth.orgId,
-                direction: m.direction === 'out' ? 'out' : 'in',
+                direction,
                 senderType,
                 senderId,
                 text: m.text,
@@ -264,6 +285,7 @@ router.post('/batch-messages', async (req, res) => {
                 telegramMessageId: String(m.telegramMessageId),
                 sentAt,
               },
+              ...(senderName ? { $set: { senderName } } : {}),
             },
             upsert: true,
           },
@@ -280,6 +302,8 @@ router.post('/batch-messages', async (req, res) => {
 
       chat.lastMessageAt = lastMessageAt;
       chat.lastMessagePreview = lastMessagePreview;
+      chat.lastMessageDirection = lastMessageDirection;
+      chat.lastMessageSenderName = lastMessageSenderName;
       chat.unreadCount = (chat.unreadCount || 0) + unreadIncrement;
       if (
         !chat.isArchived &&

@@ -45,11 +45,15 @@ import {
   subscribeLiveTelegramUpdates,
   chatMatchesPeer,
   buildLiveChatFromPeer,
+  isSlowConnection,
 
   mirrorLiveChatToCRM,
   flushMirrorQueue,
   containsTmeLink,
   searchChatForTmeLink,
+  extractMessageSender,
+  resolveMessageSenderName,
+  detectIsGroupEntity,
   LiveChat,
   LiveMessage,
   LiveStatus,
@@ -309,6 +313,36 @@ function getChatDisplayName(chat: any): string {
   return chat.title || 'Telegram User';
 }
 
+function isGroupChat(chat: any): boolean {
+  if (!chat) return false;
+  if (typeof chat.isGroup === 'boolean') return chat.isGroup;
+  if (chat.entity) return detectIsGroupEntity(chat.entity);
+  const ext = String(chat.externalChatId || '');
+  return ext.startsWith('-') && !chat.isChannel && !chat.entity?.broadcast;
+}
+
+function getSenderColorIndex(identifier: string): number {
+  let hash = 0;
+  for (let i = 0; i < identifier.length; i++) {
+    hash = (hash * 31 + identifier.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash) % 8;
+}
+
+function getMessageSenderLabel(msg: any, chat: any): string {
+  if (!msg) return 'Replied message';
+  if (msg.direction === 'out') return 'You';
+  if (msg.senderName?.trim()) return msg.senderName.trim();
+  if (isGroupChat(chat)) {
+    const groupId = String(chat?.entity?.id || chat?.externalChatId || '');
+    if (msg.senderId && groupId && String(msg.senderId) === groupId) {
+      return getChatDisplayName(chat);
+    }
+    return 'Member';
+  }
+  return getChatDisplayName(chat);
+}
+
 function getChatAccountId(chat: any): string {
   return String(chat?.telegramAccountId?._id || chat?.telegramAccountId || '');
 }
@@ -470,6 +504,10 @@ function mergeLiveAndDbChats(liveChats: any[], dbChats: any[]): any[] {
       return {
         ...liveChat,
         _id: match._id || liveChat._id,
+        isGroup: liveChat.isGroup ?? match.isGroup,
+        isChannel: liveChat.isChannel ?? (match as any).isChannel,
+        lastMessageDirection: liveChat.lastMessageDirection || match.lastMessageDirection,
+        lastMessageSenderName: liveChat.lastMessageSenderName || match.lastMessageSenderName,
         isArchived: Boolean(match.isArchived !== undefined ? match.isArchived : liveChat.isArchived),
         isTransferred: Boolean(
           match.isTransferred ||
@@ -557,7 +595,10 @@ function mergeChat(old: any, inc: any, selectedChatId?: string | null): any {
     inputEntity: inc.inputEntity || old.inputEntity,
     telegramAccountId: inc.telegramAccountId || old.telegramAccountId,
     telegramAccount: inc.telegramAccount || old.telegramAccount,
+    isGroup: inc.isGroup ?? old.isGroup,
+    isChannel: inc.isChannel ?? old.isChannel,
     lastMessageDirection: inc.lastMessageDirection || old.lastMessageDirection,
+    lastMessageSenderName: inc.lastMessageSenderName ?? old.lastMessageSenderName,
     contactId: {
       ...(old.contactId || {}),
       ...(inc.contactId || {}),
@@ -575,11 +616,16 @@ function mergeChat(old: any, inc: any, selectedChatId?: string | null): any {
     base.lastMessageAt = old.lastMessageAt;
     base.lastMessagePreview = old.lastMessagePreview ?? inc.lastMessagePreview;
     base.lastMessageDirection = old.lastMessageDirection || inc.lastMessageDirection;
+    base.lastMessageSenderName = old.lastMessageSenderName ?? inc.lastMessageSenderName;
     base.unreadCount = selected ? 0 : Math.max(Number(old.unreadCount || 0), Number(inc.unreadCount || 0));
   } else {
     base.lastMessageAt = inc.lastMessageAt || old.lastMessageAt;
     base.lastMessagePreview = inc.lastMessagePreview ?? old.lastMessagePreview;
     base.lastMessageDirection = inc.lastMessageDirection || old.lastMessageDirection;
+    base.lastMessageSenderName =
+      inc.lastMessageDirection === 'out'
+        ? undefined
+        : (inc.lastMessageSenderName ?? old.lastMessageSenderName);
     base.unreadCount = selected ? 0 : Number(inc.unreadCount ?? old.unreadCount ?? 0);
   }
 
@@ -588,36 +634,40 @@ function mergeChat(old: any, inc: any, selectedChatId?: string | null): any {
 }
 
 /**
- * Merge an authoritative fetched list into the current list without rolling back
- * fresher live updates. Incoming provides structure/authoritative CRM fields;
- * previous wins for newer last message/unread when it is clearly fresher.
+ * Upsert a fetched list into the current list without ever wiping rows.
+ *
+ * Every source (server snapshot, MTProto dialogs, cached list) can come back
+ * partial or empty on a slow connection — Telegram can time out, a page can be
+ * truncated, or one of several accounts can be offline. A previous version
+ * rebuilt the list from `incoming` only, so a single partial response made the
+ * whole inbox disappear right after loading. We now start from `prev` and merge
+ * incoming rows on top, so a bad/short fetch can only add or refresh chats,
+ * never delete them.
  */
 function mergeChatLists(
   prev: any[],
   incoming: any[],
   selectedChatId?: string | null,
-  keepKeys?: Set<string>
+  _keepKeys?: Set<string>
 ): any[] {
-  const prevMap = new Map<string, any>();
-  for (const c of prev) prevMap.set(getChatKey(c), c);
-
-  const merged = incoming.map((inc) => {
-    const key = getChatKey(inc);
-    const old = prevMap.get(key);
-    if (!old) {
-      const selected = selectedChatId && (inc._id === selectedChatId || inc.externalChatId === selectedChatId);
-      return selected ? { ...inc, unreadCount: 0 } : inc;
-    }
-
-    return mergeChat(old, inc, selectedChatId);
+  const merged = [...prev];
+  const index = new Map<string, number>();
+  merged.forEach((c, i) => {
+    const key = getChatKey(c);
+    if (key) index.set(key, i);
   });
 
-  // Keep pending/live-only chats that were not present in the fetched snapshot.
-  if (keepKeys && keepKeys.size > 0) {
-    for (const old of prev) {
-      const key = getChatKey(old);
-      if (!key || merged.some((c) => getChatKey(c) === key)) continue;
-      if (keepKeys.has(key)) merged.push(old);
+  for (const inc of incoming) {
+    const key = getChatKey(inc);
+    const idx = key ? index.get(key) : undefined;
+    if (idx === undefined) {
+      const selected = Boolean(
+        selectedChatId && (inc._id === selectedChatId || inc.externalChatId === selectedChatId)
+      );
+      merged.push(selected ? { ...inc, unreadCount: 0 } : inc);
+      if (key) index.set(key, merged.length - 1);
+    } else {
+      merged[idx] = mergeChat(merged[idx], inc, selectedChatId);
     }
   }
 
@@ -843,6 +893,7 @@ const ChatItem = memo(function ChatItem({
   onSelect: (id: string) => void;
 }) {
   const contactName = getChatDisplayName(chat);
+  const isGroup = isGroupChat(chat);
   const isBlocked = Boolean(chat.isBlocked || chat.contactId?.isBlocked);
 
   const avatarUrl =
@@ -876,6 +927,11 @@ const ChatItem = memo(function ChatItem({
       <div className="chat-main-wrap">
         <div className="chat-row-top">
           <div className="contact-title-group">
+            {isGroup && (
+              <span className="group-chat-icon" title="Group chat" aria-hidden="true">
+                <UsersIcon size={13} />
+              </span>
+            )}
             <span className="contact-name">{contactName}</span>
             {isRepeated && !chat.isArchived && (
               <RepeatedIndicator collisionInfo={collisionInfo} />
@@ -897,7 +953,12 @@ const ChatItem = memo(function ChatItem({
                 return <><span className="chat-preview-draft">Draft: </span>{draft.text.trim()}</>;
               }
               const raw = String(chat.lastMessagePreview || '');
-              const prefix = chat.lastMessageDirection === 'out' ? <span className="chat-preview-prefix">You: </span> : null;
+              const prefix =
+                chat.lastMessageDirection === 'out' ? (
+                  <span className="chat-preview-prefix">You: </span>
+                ) : isGroup && chat.lastMessageSenderName ? (
+                  <span className="chat-preview-prefix">{chat.lastMessageSenderName}: </span>
+                ) : null;
               const mediaLabel =
                 raw === '[Photo]' || raw.startsWith('data:image') ? 'Photo'
                 : raw === '[Video]' ? 'Video'
@@ -1144,6 +1205,8 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   const unknownChatFetches = useRef<Set<string>>(new Set());
   // Latest chat list for use inside live-update handlers (which are bound once).
   const chatsRef = useRef<any[]>([]);
+  // Latest linked accounts for timers created once (mount effect).
+  const telegramAccountsRef = useRef<any[]>([]);
   const chatListRef = useRef<HTMLUListElement | null>(null);
   const chatCacheSigRef = useRef('');
   // Currently open conversation, so live messages there never show as unread.
@@ -1172,6 +1235,10 @@ export default function Inbox({ role, onAddTelegram }: Props) {
   useEffect(() => {
     chatsRef.current = chats;
   }, [chats]);
+
+  useEffect(() => {
+    telegramAccountsRef.current = telegramAccounts;
+  }, [telegramAccounts]);
 
   useEffect(() => {
     selectedChatIdRef.current = selectedChatId;
@@ -1421,6 +1488,18 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       await deleteSession(id);
       await api.unlinkTelegramAccount(id);
       await fetchAccounts();
+      // Deliberately drop this account's rows: unlike a partial network fetch,
+      // unlinking is an explicit removal, so the merge guard must not keep them.
+      setChats((prev) =>
+        prev.filter((c) => getChatAccountId(c) !== String(id))
+      );
+      setSelectedChatId((curr) => {
+        if (!curr) return curr;
+        const stillThere = chatsRef.current.some(
+          (c) => getChatAccountId(c) !== String(id) && (c._id === curr || c.externalChatId === curr)
+        );
+        return stillThere ? curr : null;
+      });
       loadChats(false);
       notify(`Disconnected ${name}`, 'success');
     } catch (err: any) {
@@ -1624,7 +1703,12 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       };
 
       const dbPromise = api
-        .listChats({ scope, q: debouncedQuery || undefined, includeArchived: true })
+        .listChats({
+          scope,
+          q: debouncedQuery || undefined,
+          includeArchived: true,
+          limit: isSlowConnection() ? 200 : 1000,
+        })
         .then((res) => {
           setServerReachable(true);
           dbChats = res.chats || [];
@@ -1680,6 +1764,12 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       }
     }
   }, [telegramAccounts, scope, debouncedQuery, fetchRepeatedIds, mergePendingNewChats]);
+
+  // Latest loadChats for timers/handlers that are created once (mount effect).
+  const loadChatsRef = useRef(loadChats);
+  useEffect(() => {
+    loadChatsRef.current = loadChats;
+  }, [loadChats]);
 
   const loadMoreChats = useCallback(async () => {
     if (loadingMoreChats || !hasMoreChats) return;
@@ -1764,6 +1854,47 @@ export default function Inbox({ role, onAddTelegram }: Props) {
     const cleanups: Array<() => void> = [];
     let isCancelled = false;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    // Never leave the list stuck on skeletons just because Telegram is slow to
+    // answer. After a short grace period the shell shows whatever we have (the
+    // local cache or an honest empty/connecting state); rows still stream in.
+    slowTimer = setTimeout(() => {
+      if (!isCancelled) setLoadingChats(false);
+    }, 8000);
+
+    // Low-connection resilience: if the first pass produced nothing (both the
+    // server and MTProto timed out), retry with exponential backoff instead of
+    // waiting for a manual refresh. `waitForChats = false` also keeps retrying
+    // while the linked-account lookup itself failed, so the app can't get stuck
+    // offline on cached chats alone.
+    let retryDelay = 5000;
+    let retryAttempts = 0;
+    const MAX_RETRY_ATTEMPTS = 6;
+    const stillNeedsWork = (waitForChats: boolean) =>
+      chatsRef.current.length === 0 ||
+      (!waitForChats && telegramAccountsRef.current.length === 0);
+    const scheduleRetry = (waitForChats = true) => {
+      if (isCancelled) return;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = setTimeout(async () => {
+        if (isCancelled) return;
+        if (!stillNeedsWork(waitForChats)) return;
+        retryAttempts += 1;
+        if (retryAttempts > MAX_RETRY_ATTEMPTS) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          retryDelay = Math.min(retryDelay * 2, 60000);
+          scheduleRetry(waitForChats);
+          return;
+        }
+        await loadChatsRef.current(false, true).catch(() => {});
+        if (!isCancelled && stillNeedsWork(waitForChats) && retryAttempts < MAX_RETRY_ATTEMPTS) {
+          retryDelay = Math.min(retryDelay * 2, 60000);
+          scheduleRetry(waitForChats);
+        }
+      }, retryDelay);
+    };
 
     // Immediately fetch whatever is already in the DB (fast, no Telegram session needed)
     fetchRepeatedIds();
@@ -1780,7 +1911,11 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       // poll instead of using a WebSocket.
       if (role === 'owner') {
         api
-          .listChats({ scope, includeArchived: true })
+          .listChats({
+            scope,
+            includeArchived: true,
+            limit: isSlowConnection() ? 200 : 500,
+          })
           .then((res) => {
             const fetched = mergePendingNewChats(res.chats || []);
             seedKnownClients(fetched);
@@ -1799,7 +1934,12 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       const cachedPromise = loadCachedChats().catch(() => [] as any[]);
       const dbPromise = (async () => {
         const lastSync = await kvGet('last_chats_sync_at').catch(() => null);
-        const res = await api.listChats({ scope, includeArchived: true, updatedSince: lastSync || undefined, limit: 500 });
+        const res = await api.listChats({
+          scope,
+          includeArchived: true,
+          updatedSince: lastSync || undefined,
+          limit: isSlowConnection() ? 200 : 500,
+        });
         if (!isCancelled) setServerReachable(true);
         if (res.serverTime) await kvSet('last_chats_sync_at', res.serverTime).catch(() => {});
         return (res.chats || []) as any[];
@@ -1846,6 +1986,9 @@ export default function Inbox({ role, onAddTelegram }: Props) {
       if (accounts.length === 0) {
         setLiveStatus(navigator.onLine === false ? 'waiting' : 'offline');
         if (cachedChats.length === 0) setLoadingChats(false);
+        // Account lookup may itself have failed on a weak link. Keep trying to
+        // recover it in the background instead of staying "offline" forever.
+        scheduleRetry(false);
         return;
       }
 
@@ -1940,12 +2083,14 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 ? new Date(msg.date * 1000).toISOString()
                 : new Date().toISOString();
               const isOut = Boolean(msg.out);
+              const { senderId, senderName } = extractMessageSender(msg);
               const liveMsg: LiveMessage = {
                 _id: String(msg.id),
                 telegramMessageId: String(msg.id),
                 direction: isOut ? 'out' : 'in',
                 senderType: isOut ? 'agent' : 'contact',
-                senderId: msg.senderId ? String(msg.senderId) : undefined,
+                senderId,
+                senderName,
                 text: msg.message || '',
                 sentAt,
                 rawMedia: msg.media,
@@ -1963,7 +2108,23 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 const isOpen =
                   selectedChatIdRef.current === target._id ||
                   selectedChatIdRef.current === target.externalChatId;
+                const targetIsGroup = isGroupChat(target);
                 mirrorLiveChatToCRM(accountId, target, [liveMsg]).catch(() => {});
+
+                if (!isOut && targetIsGroup && !senderName) {
+                  void resolveMessageSenderName(cl, msg).then((resolvedName) => {
+                    if (!resolvedName) return;
+                    setChats((prev) =>
+                      prev.map((c) => {
+                        const cAcc = getChatAccountId(c);
+                        if (cAcc && cAcc !== accountId) return c;
+                        if (!chatMatchesPeer(c, peerIds)) return c;
+                        if (c.lastMessageAt !== sentAt) return c;
+                        return { ...c, lastMessageSenderName: resolvedName };
+                      })
+                    );
+                  });
+                }
 
                 // Desktop push notification for new incoming messages when the
                 // conversation isn't actively being viewed (or the window is
@@ -1973,9 +2134,10 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                   countNewClient(target);
                   if (!isOpen || !windowFocused) {
                     const chatName = getChatDisplayName(target);
+                    const rawBody = text || (msg.media ? 'Photo' : 'New message');
                     notifyNewMessage({
                       title: chatName,
-                      body: text || (msg.media ? 'Photo' : 'New message'),
+                      body: targetIsGroup && senderName ? `${senderName}: ${rawBody}` : rawBody,
                       chatId: String(target._id || target.externalChatId || ''),
                     }).catch(() => {});
                   }
@@ -2016,6 +2178,7 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                     lastMessagePreview: text,
                     lastMessageAt: sentAt,
                     lastMessageDirection: isOut ? 'out' : 'in',
+                    lastMessageSenderName: !isOut && isGroupChat(current) ? senderName : undefined,
                     isTransferred: isTrans,
                     unreadCount: isOut || isOpen ? 0 : (current.unreadCount || 0) + 1,
                   };
@@ -2242,13 +2405,21 @@ export default function Inbox({ role, onAddTelegram }: Props) {
           setChats((prev) => mergeChatLists(prev, fetched, selectedChatIdRef.current, pendingKeys));
         }
       } finally {
-        if (!isCancelled) setLoadingChats(false);
+        if (!isCancelled) {
+          setLoadingChats(false);
+          if (slowTimer) clearTimeout(slowTimer);
+          // If we ended up with nothing, keep retrying quietly in the
+          // background (the timer exits immediately once a chat arrives).
+          if (chatsRef.current.length === 0) scheduleRetry();
+        }
       }
     })();
 
     return () => {
       isCancelled = true;
       if (pollTimer) clearInterval(pollTimer);
+      if (slowTimer) clearTimeout(slowTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       for (const cleanup of cleanups) cleanup();
       flushKnownClientIds();
     };
@@ -3031,7 +3202,9 @@ export default function Inbox({ role, onAddTelegram }: Props) {
                 {query.trim()
                   ? `No conversations match “${query.trim()}”.`
                   : filter === 'all'
-                    ? 'No conversations yet.'
+                    ? connKind === 'live'
+                      ? 'No conversations yet.'
+                      : 'Connecting… your saved conversations will appear here.'
                     : 'Nothing in this view.'}
               </p>
             </li>
@@ -3111,7 +3284,13 @@ export default function Inbox({ role, onAddTelegram }: Props) {
               // slow connections. Let the normal refresh cadence reconcile.
               if (preview) {
                 setChats((prev) => prev.map((c) => (c._id === selectedChat._id || c.externalChatId === selectedChat.externalChatId)
-                  ? { ...c, lastMessagePreview: preview, lastMessageDirection: direction || c.lastMessageDirection, lastMessageAt: at || c.lastMessageAt }
+                  ? {
+                      ...c,
+                      lastMessagePreview: preview,
+                      lastMessageDirection: direction || c.lastMessageDirection,
+                      lastMessageSenderName: direction === 'out' ? undefined : c.lastMessageSenderName,
+                      lastMessageAt: at || c.lastMessageAt,
+                    }
                   : c));
               }
             }}
@@ -3658,6 +3837,16 @@ function ChatThread({
     chatClient.markAsRead(entity).catch(() => {});
   }, [chatClient, messages.length, chat.inputEntity, chat.entity]);
 
+  const applyResolvedSenders = (resolvedBySenderId: Record<string, string>) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.senderName || !m.senderId) return m;
+        const name = resolvedBySenderId[String(m.senderId)];
+        return name ? { ...m, senderName: name } : m;
+      })
+    );
+  };
+
   const fetchMessages = async (isInitial = false, merge = false) => {
     try {
       const hasCached = Boolean(threadMessageCache.get(cacheKey)?.messages?.length);
@@ -3684,7 +3873,7 @@ function ChatThread({
         const res = await fetchLiveTelegramMessages(
           chatClient,
           peer,
-          { limit: 100 },
+          { limit: 100, onSendersResolved: applyResolvedSenders },
           (msgId, dataUrl) => {
             setMessages((prev) =>
               prev.map((m) => (m.telegramMessageId === msgId ? { ...m, mediaRef: dataUrl } : m))
@@ -3798,7 +3987,7 @@ function ChatThread({
         const res = await fetchLiveTelegramMessages(
           chatClient,
           peer,
-          { limit: 100, offsetId: oldestId },
+          { limit: 100, offsetId: oldestId, onSendersResolved: applyResolvedSenders },
           (msgId, dataUrl) => {
             setMessages((prev) =>
               prev.map((m) => (m.telegramMessageId === msgId ? { ...m, mediaRef: dataUrl } : m))
@@ -3885,7 +4074,7 @@ function ChatThread({
         const res = await fetchLiveTelegramMessages(
           chatClient,
           peer,
-          { limit: 100, offsetId: currentOldestId },
+          { limit: 100, offsetId: currentOldestId, onSendersResolved: applyResolvedSenders },
           (msgId, dataUrl) => {
             setMessages((prev) =>
               prev.map((m) => (m.telegramMessageId === msgId ? { ...m, mediaRef: dataUrl } : m))
@@ -3941,11 +4130,14 @@ function ChatThread({
         (msg, _peerId, peerIds) => {
           if (!chatMatchesPeer(chat, peerIds)) return;
           const msgId = String(msg.id);
+          const { senderId, senderName } = extractMessageSender(msg);
           const liveMsg: LiveMessage = {
             _id: msgId,
             telegramMessageId: msgId,
             direction: msg.out ? 'out' : 'in',
             senderType: msg.out ? outgoingSenderType : 'contact',
+            senderId,
+            senderName,
             text: msg.message || (msg.media ? '[Photo]' : ''),
             sentAt: new Date((msg.date || Date.now() / 1000) * 1000).toISOString(),
             rawMedia: msg.media,
@@ -3963,6 +4155,20 @@ function ChatThread({
           });
           // Mirror to the server so the owner's poll-based view sees it too.
           mirrorLiveChatToCRM(chatAccountId, chat, [liveMsg]).catch(() => {});
+
+          if (!msg.out && isGroup && !senderName) {
+            void resolveMessageSenderName(chatClient, msg).then((resolvedName) => {
+              if (!resolvedName) return;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  String(m.telegramMessageId) === msgId && !m.senderName
+                    ? { ...m, senderName: resolvedName }
+                    : m
+                )
+              );
+              mirrorLiveChatToCRM(chatAccountId, chat, [{ ...liveMsg, senderName: resolvedName }]).catch(() => {});
+            });
+          }
 
 
           // Fetch attached photos in the background so they appear instantly.
@@ -4271,6 +4477,7 @@ function ChatThread({
   }
 
   const contactName = getChatDisplayName(chat);
+  const isGroup = isGroupChat(chat);
   const isBlocked = Boolean(chat.isBlocked || chat.contactId?.isBlocked);
 
   return (
@@ -4311,6 +4518,14 @@ function ChatThread({
               )}
             </div>
             <div className="thread-contact-sub">
+              {isGroup && (
+                <span className="group-badge">
+                  <UsersIcon size={11} />
+                  {chat.entity?.participantsCount
+                    ? `Group · ${chat.entity.participantsCount} members`
+                    : 'Group'}
+                </span>
+              )}
               {chat.agentId?.displayName && (
                 <span className="agent-badge">Assigned: {chat.agentId.displayName}</span>
               )}
@@ -4548,13 +4763,30 @@ function ChatThread({
           const isMediaPlaceholderText = (t?: string) =>
             !t || t === '[Media]' || t === '[Photo]' || t.startsWith('[Photo');
 
+          const renderGroupSender = (msg: any, prevMsg: any) => {
+            if (!isGroup || msg.direction !== 'in') return null;
+            if (!msg.senderName && !msg.senderId) return null;
+            const sameSenderAsPrev =
+              prevMsg &&
+              prevMsg.direction === 'in' &&
+              (prevMsg.senderId && msg.senderId
+                ? String(prevMsg.senderId) === String(msg.senderId)
+                : Boolean(prevMsg.senderName && msg.senderName && prevMsg.senderName === msg.senderName));
+            if (sameSenderAsPrev) return null;
+            const label = getMessageSenderLabel(msg, chat);
+            const colorIdx = getSenderColorIndex(String(msg.senderId || label));
+            return (
+              <div className={`bubble-sender-name sender-color-${colorIdx}`}>
+                {label}
+              </div>
+            );
+          };
+
           const renderReplyQuote = (msg: any) => {
             if (!msg.replyToMsgId) return null;
             const target = msgById.get(String(msg.replyToMsgId));
             const senderLabel = target
-              ? target.direction === 'out'
-                ? 'You'
-                : getChatDisplayName(chat)
+              ? getMessageSenderLabel(target, chat)
               : 'Replied message';
             const snippet =
               msg.replyQuoteText ||
@@ -4600,7 +4832,15 @@ function ChatThread({
             return <p className="bubble-text bubble-translation">{tr}</p>;
           };
 
-          return groupedItems.slice(renderStart).map((entry) => {
+          const visibleEntries = groupedItems.slice(renderStart);
+          return visibleEntries.map((entry, entryIdx) => {
+            const prevEntry = entryIdx > 0 ? visibleEntries[entryIdx - 1] : null;
+            const prevMsg = prevEntry
+              ? prevEntry.kind === 'album'
+                ? prevEntry.items[0]
+                : prevEntry.msg
+              : null;
+
             if (entry.kind === 'album') {
               const first = entry.items[0];
               const last = entry.items[entry.items.length - 1];
@@ -4612,6 +4852,7 @@ function ChatThread({
                   data-msg-id={String(first.telegramMessageId || first._id || '')}
                   className={`message-bubble ${first.direction} is-album`}
                 >
+                  {renderGroupSender(first, prevMsg)}
                   {renderReplyQuote(first)}
                   <div className={`bubble-media-grid count-${Math.min(count, 4)}`}>
                     {entry.items.map((item, idx) =>
@@ -4672,6 +4913,7 @@ function ChatThread({
                 data-msg-id={String(m.telegramMessageId || m._id || '')}
                 className={`message-bubble ${m.direction}`}
               >
+                {renderGroupSender(m, prevMsg)}
                 {renderReplyQuote(m)}
                 {m.mediaRef ? (
                   <div className="bubble-media-wrapper" onClick={() => setPreviewMedia({ url: m.mediaRef, items: [m.mediaRef], index: 0 })}>
@@ -4736,7 +4978,7 @@ function ChatThread({
         {replyingTo && (
           <div className="composer-reply-bar">
             <div className="composer-reply-info">
-              <span className="composer-reply-title">Replying to {replyingTo.direction === 'out' ? 'You' : getChatDisplayName(chat)}</span>
+              <span className="composer-reply-title">Replying to {getMessageSenderLabel(replyingTo, chat)}</span>
               <span className="composer-reply-snippet">
                 {replyingTo.text && !String(replyingTo.text).startsWith('[') ? replyingTo.text : (replyingTo.mediaRef ? 'Photo' : 'Message')}
               </span>

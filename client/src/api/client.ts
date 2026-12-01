@@ -18,11 +18,14 @@ async function request<T>(path: string, options: RequestInit = {}, isRetry = fal
   const isGet = method === 'GET';
   // Reads (chat lists, message pages) can be large on a slow link; writes stay
   // snappy so a failed action surfaces quickly. The UI never blocks on this
-  // because chat lists are published progressively.
-  const timeoutMs = isGet ? 15000 : 10000;
+  // because chat lists are published progressively and kept from cache, so a
+  // generous read timeout is safe and prevents partial/empty responses on 2G/3G.
+  const timeoutMs = isGet ? 30000 : 12000;
   const controller = new AbortController();
+  let timedOut = false;
   const timer = setTimeout(() => {
-    controller.abort(new Error(`Request timed out after ${timeoutMs / 1000} seconds`));
+    timedOut = true;
+    controller.abort();
   }, timeoutMs);
 
   try {
@@ -39,11 +42,18 @@ async function request<T>(path: string, options: RequestInit = {}, isRetry = fal
 
     if (res.status === 401 && accessToken && !isRetry) {
       // Access token expired — try a refresh once, then retry the request.
+      // A refresh that fails because the network is flaky must NOT sign the
+      // user out; only an explicit rejection of the refresh token does.
       const refreshed = await tryRefresh();
-      if (refreshed) {
+      if (refreshed === 'ok') {
         return request<T>(path, options, true, attempt);
       }
-      if (authFailureHandler) authFailureHandler();
+      if (refreshed === 'invalid' && authFailureHandler) authFailureHandler();
+      throw new Error(
+        refreshed === 'invalid'
+          ? 'Session expired. Please sign in again.'
+          : 'Could not refresh the session while offline. Retrying automatically.'
+      );
     }
 
     if (!res.ok) {
@@ -56,7 +66,11 @@ async function request<T>(path: string, options: RequestInit = {}, isRetry = fal
     return res.json();
   } catch (err: any) {
     const status = err?.status;
-    const isAbort = err?.name === 'AbortError' || err?.message?.includes('aborted');
+    const isAbort =
+      timedOut ||
+      err?.name === 'AbortError' ||
+      err?.name === 'TimeoutError' ||
+      /abort|timed out/i.test(err?.message || '');
     const retryable =
       isGet &&
       !isRetry &&
@@ -64,7 +78,8 @@ async function request<T>(path: string, options: RequestInit = {}, isRetry = fal
       (isAbort || !status || status >= 500);
 
     if (retryable) {
-      const delay = 300 * Math.pow(2, attempt) + Math.round(Math.random() * 200);
+      // Jittered backoff gives a weak link time to recover between attempts.
+      const delay = 700 * Math.pow(2, attempt) + Math.round(Math.random() * 500);
       await new Promise((resolve) => setTimeout(resolve, delay));
       return request<T>(path, options, isRetry, attempt + 1);
     }
@@ -78,13 +93,21 @@ async function request<T>(path: string, options: RequestInit = {}, isRetry = fal
   }
 }
 
-export async function tryRefresh(): Promise<boolean> {
+export type RefreshResult = 'ok' | 'invalid' | 'network';
+
+/**
+ * Refreshes the access token. Distinguishes a rejected refresh token (sign the
+ * user out) from a transient network/timeout failure (keep the session and let
+ * the next request retry). Conflating the two used to log users out on weak
+ * connections right after the inbox finished loading.
+ */
+export async function tryRefresh(): Promise<RefreshResult> {
   const { refreshToken } = await loadAuthTokens();
-  if (!refreshToken) return false;
+  if (!refreshToken) return 'invalid';
   const controller = new AbortController();
   const timer = setTimeout(() => {
-    controller.abort(new Error('Refresh request timed out after 6 seconds'));
-  }, 6000);
+    controller.abort();
+  }, 20000);
   try {
     const res = await fetch(`${BASE_URL}/auth/refresh`, {
       method: 'POST',
@@ -92,12 +115,14 @@ export async function tryRefresh(): Promise<boolean> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken }),
     });
-    if (!res.ok) return false;
+    if (res.status === 401 || res.status === 403) return 'invalid';
+    if (!res.ok) return 'network';
     const { accessToken } = await res.json();
+    if (!accessToken) return 'network';
     await saveAuthTokens(accessToken, refreshToken);
-    return true;
+    return 'ok';
   } catch {
-    return false;
+    return 'network';
   } finally {
     clearTimeout(timer);
   }
@@ -156,11 +181,13 @@ export const api = {
       isBlocked?: boolean;
     };
     isArchived?: boolean;
+    isGroup?: boolean;
     messages: Array<{
       telegramMessageId: string;
       direction: 'in' | 'out';
       senderType: 'contact' | 'agent' | 'owner';
       senderId?: string;
+      senderName?: string;
       text?: string;
       mediaRef?: string;
       sentAt: string;
@@ -177,11 +204,15 @@ export const api = {
       chatExternalId: string;
       contact: { telegramUserId?: string; username?: string; phoneNumber?: string; avatarUrl?: string };
       isArchived?: boolean;
+      isGroup?: boolean;
+      lastMessageDirection?: 'in' | 'out';
+      lastMessageSenderName?: string;
       messages: Array<{
         telegramMessageId: string;
         direction: 'in' | 'out';
         senderType: 'contact' | 'agent' | 'owner';
         senderId?: string;
+        senderName?: string;
         text?: string;
         mediaRef?: string;
         sentAt: string;

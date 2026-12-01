@@ -32,9 +32,13 @@ export interface LiveChat {
   };
   lastMessageAt?: string;
   lastMessagePreview?: string;
+  lastMessageDirection?: 'in' | 'out';
+  lastMessageSenderName?: string;
   unreadCount: number;
   isArchived: boolean;
   isBlocked: boolean;
+  isGroup?: boolean;
+  isChannel?: boolean;
   readOutboxMaxId?: number;
   entity: any;
   inputEntity?: any;
@@ -46,6 +50,7 @@ export interface LiveMessage {
   direction: 'in' | 'out';
   senderType: 'contact' | 'agent' | 'owner';
   senderId?: string;
+  senderName?: string;
   text?: string;
   mediaRef?: string;
   sentAt: string;
@@ -53,6 +58,84 @@ export interface LiveMessage {
   replyToMsgId?: string;
   replyQuoteText?: string;
   groupedId?: string;
+}
+
+const senderNameCache = new Map<string, string>();
+
+export function formatSenderEntityName(sender: any, postAuthor?: string): string | undefined {
+  if (sender) {
+    const full = [sender.firstName, sender.lastName].filter(Boolean).join(' ').trim();
+    if (full) return full;
+    const title = typeof sender.title === 'string' ? sender.title.trim() : '';
+    if (title) return title;
+    if (sender.username) return `@${String(sender.username).replace(/^@/, '')}`;
+    if (sender.phone) {
+      const p = String(sender.phone);
+      return p.startsWith('+') ? p : `+${p}`;
+    }
+  }
+  const author = typeof postAuthor === 'string' ? postAuthor.trim() : '';
+  return author || undefined;
+}
+
+export function extractMessageSender(m: any): { senderId?: string; senderName?: string } {
+  if (!m) return {};
+  const senderId = m.senderId ? String(m.senderId) : undefined;
+  let senderName = formatSenderEntityName(m.sender, m.postAuthor);
+  if (senderId && senderName) {
+    senderNameCache.set(senderId, senderName);
+  } else if (senderId && !senderName) {
+    senderName = senderNameCache.get(senderId);
+  }
+  return { senderId, senderName };
+}
+
+export async function resolveMessageSenderName(
+  client: TelegramClient | null | undefined,
+  m: any
+): Promise<string | undefined> {
+  const initial = extractMessageSender(m);
+  if (initial.senderName) return initial.senderName;
+  if (!client || !client.connected || !m) return undefined;
+
+  try {
+    if (typeof m.getSender === 'function') {
+      const sender = await withTimeout<any>(m.getSender().catch(() => null), 2000);
+      const name = formatSenderEntityName(sender, m.postAuthor);
+      if (name) {
+        if (m.senderId) senderNameCache.set(String(m.senderId), name);
+        return name;
+      }
+    }
+    if (m.senderId) {
+      const rawId = String(m.senderId);
+      const peerArg = /^-?\d+$/.test(rawId) ? Number(rawId) : rawId;
+      const entity = await withTimeout<any>(client.getEntity(peerArg).catch(() => null), 2000);
+      const name = formatSenderEntityName(entity, m.postAuthor);
+      if (name) {
+        senderNameCache.set(rawId, name);
+        return name;
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
+export function detectIsGroupEntity(entity: any, dialog?: any): boolean {
+  return Boolean(
+    dialog?.isGroup ||
+      entity?.className === 'Chat' ||
+      entity?.className === 'ChatForbidden' ||
+      (entity?.className === 'Channel' && Boolean(entity?.megagroup))
+  );
+}
+
+export function detectIsChannelEntity(entity: any, dialog?: any): boolean {
+  if (detectIsGroupEntity(entity, dialog)) return false;
+  return Boolean(
+    dialog?.isChannel ||
+      (entity?.className === 'Channel' && !entity?.megagroup)
+  );
 }
 
 export interface FetchMessagesResult {
@@ -80,6 +163,25 @@ async function runWithConcurrency<T>(items: T[], limit: number, fn: (item: T) =>
     }
   });
   await Promise.allSettled(workers);
+}
+
+/**
+ * Best-effort detection of a constrained link (2G/2.5G/3G or Save-Data).
+ * Used to shrink dialog pages/timeouts so the inbox still paints quickly
+ * instead of waiting tens of seconds for a huge payload.
+ */
+export function isSlowConnection(): boolean {
+  try {
+    const nav: any = typeof navigator !== 'undefined' ? navigator : null;
+    if (!nav) return false;
+    const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+    if (!conn) return false;
+    if (conn.saveData) return true;
+    const type = String(conn.effectiveType || '');
+    return type === 'slow-2g' || type === '2g' || type === '3g';
+  } catch {
+    return false;
+  }
 }
 
 /** Returns true when text contains a Telegram link (e.g. t.me/... or https://t.me/...). */
@@ -137,35 +239,50 @@ export async function fetchLiveTelegramChats(
   }
 
   try {
+    const slow = isSlowConnection();
+    // On a constrained link, a 500-dialog page can take longer than the whole
+    // startup budget and arrives too late to help. Fetch a smaller first page,
+    // then the normal generous limits are used on healthy connections.
+    const effectiveLimit = slow ? Math.min(limit, 120) : limit;
+
     // 1. Get blocked contacts from Telegram in the BACKGROUND (do not block
-    // dialog loading). Results are merged in when available.
+    // dialog loading). Results are merged in when available. Skip on slow
+    // links — it is an extra round-trip for a cosmetic badge.
     const blockedUserIds = new Set<string>();
-    (async () => {
-      try {
-        const blockedRes: any = await withTimeout(
-          client.invoke(new (Api as any).contacts.GetBlocked({ offset: 0, limit: 100 })),
-          4000
-        );
-        if (blockedRes?.blocked && Array.isArray(blockedRes.blocked)) {
-          for (const b of blockedRes.blocked) {
-            const pid = b.peerId?.userId || b.peerId?.chatId || b.peerId?.channelId || b.userId;
-            if (pid) blockedUserIds.add(String(pid));
+    if (!slow) {
+      (async () => {
+        try {
+          const blockedRes: any = await withTimeout(
+            client.invoke(new (Api as any).contacts.GetBlocked({ offset: 0, limit: 100 })),
+            4000
+          );
+          if (blockedRes?.blocked && Array.isArray(blockedRes.blocked)) {
+            for (const b of blockedRes.blocked) {
+              const pid = b.peerId?.userId || b.peerId?.chatId || b.peerId?.channelId || b.userId;
+              if (pid) blockedUserIds.add(String(pid));
+            }
           }
-        }
-      } catch {}
-    })();
+        } catch {}
+      })();
+    }
 
     // Fetch main dialogs (all recent) then archived (best-effort). Keep the
     // original, generous limits so the inbox shows every conversation, not
     // just the first page.
-    const archivedLimit = Math.min(limit, 30);
-    let mainDialogs = await withTimeout(client.getDialogs({ limit }), 45000)
+    const archivedLimit = slow ? Math.min(effectiveLimit, 10) : Math.min(limit, 30);
+    let mainDialogs = await withTimeout(
+      client.getDialogs({ limit: effectiveLimit }),
+      slow ? 20000 : 45000
+    )
       .then((r) => r || [])
       .catch(() => [] as any[]);
     // Slow-link fallback: if the deep page timed out, still show the first
     // page instead of an empty inbox.
-    if (mainDialogs.length === 0 && limit > 100) {
-      mainDialogs = await withTimeout(client.getDialogs({ limit: 100 }), 20000)
+    if (mainDialogs.length === 0 && effectiveLimit > 60) {
+      mainDialogs = await withTimeout(
+        client.getDialogs({ limit: 60 }),
+        slow ? 15000 : 20000
+      )
         .then((r) => r || [])
         .catch(() => [] as any[]);
     }
@@ -173,7 +290,7 @@ export async function fetchLiveTelegramChats(
     try {
       archivedDialogs = await withTimeout(
         client.getDialogs({ folder: 1, limit: archivedLimit }),
-        20000
+        slow ? 12000 : 20000
       )
         .then((r) => r || [])
         .catch(() => []);
@@ -228,8 +345,10 @@ export async function fetchLiveTelegramChats(
         // Avatar photo
         let avatarUrl: string | undefined = getCachedAvatar(externalChatId) || undefined;
         if (!avatarUrl && entity && (entity.photo || entity.className === 'User' || entity.className === 'Chat')) {
-          // Download in background without blocking loop
-          if (i < 12) {
+          // Download in background without blocking loop. On slow links only the
+          // first few visible rows get avatars immediately; the rest hydrate
+          // later at low concurrency.
+          if (i < (slow ? 3 : 12)) {
             downloadAndCacheAvatar(client, entity, externalChatId).catch(() => {});
           }
         }
@@ -245,6 +364,15 @@ export async function fetchLiveTelegramChats(
         }
 
         const lastMessageAt = dialog.date ? new Date(dialog.date * 1000).toISOString() : undefined;
+        const isGroup = detectIsGroupEntity(entity, dialog);
+        const isChannel = detectIsChannelEntity(entity, dialog);
+        const lastMessageDirection: 'in' | 'out' | undefined = dialog.message
+          ? (dialog.message.out ? 'out' : 'in')
+          : undefined;
+        const lastMessageSenderName =
+          dialog.message && !dialog.message.out && isGroup
+            ? extractMessageSender(dialog.message).senderName
+            : undefined;
 
         liveChats.push({
           _id: externalChatId,
@@ -265,9 +393,13 @@ export async function fetchLiveTelegramChats(
           },
           lastMessageAt,
           lastMessagePreview: preview,
+          lastMessageDirection,
+          lastMessageSenderName,
           unreadCount: dialog.unreadCount || 0,
           isArchived,
           isBlocked,
+          isGroup,
+          isChannel,
           readOutboxMaxId: Number((dialog as any)?.dialog?.readOutboxMaxId || 0) || undefined,
           entity,
           inputEntity: dialog.inputEntity,
@@ -290,12 +422,12 @@ export async function fetchLiveTelegramChats(
     // next refresh.
     setTimeout(() => {
       const pending = dialogs
-        .slice(12, 120)
+        .slice(12, slow ? 24 : 120)
         .filter((d) => d?.entity && !getCachedAvatar(String(d.id)));
-      runWithConcurrency(pending, 3, async (d: any) => {
+      runWithConcurrency(pending, slow ? 1 : 3, async (d: any) => {
         await downloadAndCacheAvatar(client, d.entity, String(d.id)).catch(() => {});
       }).catch(() => {});
-    }, 1500);
+    }, slow ? 4000 : 1500);
 
     return liveChats;
   } catch (err) {
@@ -314,6 +446,7 @@ export async function fetchLiveTelegramMessages(
   options: {
     limit?: number;
     offsetId?: number;
+    onSendersResolved?: (resolvedBySenderId: Record<string, string>) => void;
   } | number = 100,
   onMediaDownloaded?: (msgId: string, dataUrl: string) => void,
   resolveCachedMedia?: (msgId: string) => string | undefined
@@ -324,6 +457,7 @@ export async function fetchLiveTelegramMessages(
 
   const limit = typeof options === 'number' ? options : (options?.limit || 100);
   const offsetId = typeof options === 'object' ? options?.offsetId : undefined;
+  const onSendersResolved = typeof options === 'object' ? options?.onSendersResolved : undefined;
 
   // GramJS treats numeric strings (e.g. "123456789" or "-1001234567890") as
   // usernames unless converted to a number, which causes getMessages to fail
@@ -347,6 +481,7 @@ export async function fetchLiveTelegramMessages(
 
     const messages: LiveMessage[] = [];
     const mediaToDownload: Array<{ m: any; msgId: string }> = [];
+    const unresolvedSenders = new Map<string, any>();
     let minId: number | undefined = undefined;
 
     for (const m of rawMessages) {
@@ -360,13 +495,19 @@ export async function fetchLiveTelegramMessages(
       const isOut = Boolean(m.out);
       const text = m.message || '';
       const sentAt = new Date((m.date || Math.floor(Date.now() / 1000)) * 1000).toISOString();
+      const { senderId, senderName } = extractMessageSender(m);
+
+      if (!isOut && senderId && !senderName && !unresolvedSenders.has(senderId)) {
+        unresolvedSenders.set(senderId, m);
+      }
 
       const liveMsg: LiveMessage = {
         _id: msgId,
         telegramMessageId: msgId,
         direction: isOut ? 'out' : 'in',
         senderType: isOut ? 'agent' : 'contact',
-        senderId: m.senderId ? String(m.senderId) : undefined,
+        senderId,
+        senderName,
         text,
         sentAt,
         rawMedia: m.media,
@@ -380,6 +521,20 @@ export async function fetchLiveTelegramMessages(
       }
 
       messages.push(liveMsg);
+    }
+
+    if (unresolvedSenders.size > 0 && onSendersResolved) {
+      void (async () => {
+        const resolved: Record<string, string> = {};
+        const entries = Array.from(unresolvedSenders.entries()).slice(0, 12);
+        await runWithConcurrency(entries, 3, async ([sid, m]) => {
+          const name = await resolveMessageSenderName(client, m);
+          if (name) resolved[sid] = name;
+        });
+        if (Object.keys(resolved).length > 0) {
+          onSendersResolved(resolved);
+        }
+      })();
     }
 
     // Download media in background with limited concurrency for low-network performance.
@@ -1007,6 +1162,15 @@ export async function buildLiveChatFromPeer(
     const sentAt = seedMessage?.date
       ? new Date(seedMessage.date * 1000).toISOString()
       : new Date().toISOString();
+    const isGroup = detectIsGroupEntity(entity);
+    const isChannel = detectIsChannelEntity(entity);
+    const lastMessageDirection: 'in' | 'out' | undefined = seedMessage
+      ? (seedMessage.out ? 'out' : 'in')
+      : undefined;
+    const lastMessageSenderName =
+      seedMessage && !seedMessage.out && isGroup
+        ? await resolveMessageSenderName(client, seedMessage)
+        : undefined;
 
     return {
       _id: externalChatId,
@@ -1029,9 +1193,13 @@ export async function buildLiveChatFromPeer(
       },
       lastMessageAt: sentAt,
       lastMessagePreview: seedMessage?.message || (seedMessage?.media ? '[Photo]' : ''),
+      lastMessageDirection,
+      lastMessageSenderName,
       unreadCount: seedMessage && !seedMessage.out ? 1 : 0,
       isArchived: false,
       isBlocked: false,
+      isGroup,
+      isChannel,
       entity,
       inputEntity: (entity as any).inputEntity,
     };
@@ -1084,11 +1252,13 @@ async function flushMirrorQueueEntry(key: string): Promise<void> {
       isBlocked: entry.chat.isBlocked,
     },
     isArchived: entry.chat.isArchived,
+    isGroup: entry.chat.isGroup,
     messages: toSend.map((m) => ({
       telegramMessageId: m.telegramMessageId,
       direction: m.direction,
       senderType: m.senderType,
       senderId: m.senderId,
+      senderName: m.senderName,
       text: m.text,
       mediaRef: m.mediaRef,
       sentAt: m.sentAt,

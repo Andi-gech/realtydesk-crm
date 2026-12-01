@@ -1,6 +1,7 @@
 import { TelegramClient, Api } from 'telegram';
 import { api } from '../api/client';
 import { reconnect, getActiveTelegramClient, setupUpdateListener } from './telegram';
+import { extractMessageSender, detectIsGroupEntity } from './telegramLiveService';
 import { saveSession } from './secureStorage';
 import { downloadAndCacheAvatar, getCachedAvatar, bufferToDataUrl } from './avatarCache';
 
@@ -102,14 +103,18 @@ export async function syncAccountChats(
         isBlocked?: boolean;
       };
       isArchived?: boolean;
+      isGroup?: boolean;
       unreadCount?: number;
       lastMessageAt?: string;
       lastMessagePreview?: string;
+      lastMessageDirection?: 'in' | 'out';
+      lastMessageSenderName?: string;
       messages: Array<{
         telegramMessageId: string;
         direction: 'in' | 'out';
         senderType: 'contact' | 'agent' | 'owner';
         senderId?: string;
+        senderName?: string;
         text?: string;
         mediaRef?: string;
         sentAt: string;
@@ -159,11 +164,13 @@ export async function syncAccountChats(
           isBlocked,
         };
 
+        const isGroup = detectIsGroupEntity(entity, dialog);
         let messages: Array<{
           telegramMessageId: string;
           direction: 'in' | 'out';
           senderType: 'contact' | 'agent' | 'owner';
           senderId?: string;
+          senderName?: string;
           text?: string;
           mediaRef?: string;
           sentAt: string;
@@ -194,11 +201,13 @@ export async function syncAccountChats(
                     console.warn('[telegramSync] downloadMedia notice:', mErr);
                   }
                 }
+                const { senderId, senderName } = extractMessageSender(m);
                 messages.push({
                   telegramMessageId: String(m.id),
                   direction: m.out ? ('out' as const) : ('in' as const),
                   senderType: m.out ? outgoingSenderType : ('contact' as const),
-                  senderId: m.senderId ? String(m.senderId) : undefined,
+                  senderId,
+                  senderName,
                   text: m.message || (mediaRef ? '' : m.media ? '[Photo]' : ''),
                   mediaRef,
                   sentAt: new Date(m.date * 1000).toISOString(),
@@ -224,12 +233,14 @@ export async function syncAccountChats(
               }
             } catch {}
           }
+          const topSender = extractMessageSender(dialog.message);
           messages = [
             {
               telegramMessageId: String(dialog.message.id),
               direction: dialog.message.out ? ('out' as const) : ('in' as const),
               senderType: dialog.message.out ? outgoingSenderType : ('contact' as const),
-              senderId: dialog.message.senderId ? String(dialog.message.senderId) : undefined,
+              senderId: topSender.senderId,
+              senderName: topSender.senderName,
               text: dialog.message.message || (topMediaRef ? '' : '[Photo]'),
               mediaRef: topMediaRef,
               sentAt: new Date(dialog.message.date * 1000).toISOString(),
@@ -239,15 +250,23 @@ export async function syncAccountChats(
 
         const lastMessageDate = dialog.date ? new Date(dialog.date * 1000).toISOString() : undefined;
         const lastMessageText = dialog.message?.message || (dialog.message?.media ? '[Photo]' : '');
+        const lastMessageDirection = dialog.message ? (dialog.message.out ? ('out' as const) : ('in' as const)) : undefined;
+        const lastMessageSenderName =
+          dialog.message && !dialog.message.out && isGroup
+            ? extractMessageSender(dialog.message).senderName
+            : undefined;
 
         // Always push every dialog so 100% of chats exist in the CRM
         items.push({
           chatExternalId,
           contact,
           isArchived,
+          isGroup,
           unreadCount: dialog.unreadCount || 0,
           lastMessageAt: lastMessageDate,
           lastMessagePreview: lastMessageText,
+          lastMessageDirection,
+          lastMessageSenderName,
           messages,
         });
       } catch (err) {
@@ -345,6 +364,7 @@ export function startLiveSync(
       await api.syncMessages({
         telegramAccountId,
         chatExternalId: msg.chatExternalId,
+        isGroup: msg.isGroup,
         contact: {
           telegramUserId: msg.senderUserId || undefined,
         },
@@ -354,6 +374,7 @@ export function startLiveSync(
             direction: msg.direction,
             senderType: msg.direction === 'out' ? outgoingSenderType : 'contact',
             senderId: msg.senderUserId,
+            senderName: msg.senderName,
             text: msg.text || (mediaRef ? '' : ''),
             mediaRef,
             sentAt: msg.date.toISOString(),
@@ -441,6 +462,7 @@ export async function syncFullChatHistory(
       direction: 'in' | 'out';
       senderType: 'contact' | 'agent' | 'owner';
       senderId?: string;
+      senderName?: string;
       text?: string;
       mediaRef?: string;
       sentAt: string;
@@ -458,11 +480,13 @@ export async function syncFullChatHistory(
         } catch {}
       }
 
+      const { senderId, senderName } = extractMessageSender(m);
       messagesToSync.push({
         telegramMessageId: String(m.id),
         direction: m.out ? 'out' : 'in',
         senderType: m.out ? 'agent' : 'contact',
-        senderId: m.senderId ? String(m.senderId) : undefined,
+        senderId,
+        senderName,
         text: m.message || (mediaRef ? '' : m.media ? '[Photo]' : ''),
         mediaRef,
         sentAt: new Date(m.date * 1000).toISOString(),

@@ -219,8 +219,8 @@ export default function App() {
             }
           }
           if (isExpired) {
-            const ok = await tryRefresh();
-            if (ok) {
+            const refreshResult = await tryRefresh();
+            if (refreshResult === 'ok') {
               const tokens = await loadAuthTokens();
               accessToken = tokens.accessToken;
             }
